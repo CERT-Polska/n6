@@ -51,7 +51,7 @@ Some features of this document's layout were inspired by
 - [portal, lib, config, etc/docker, setup, cli, ...] Made several
   *security*-focused fixes, updates and adjustments. See the relevant
   bullet points (directly below as well as in the next subsection,
-  *System/Configuration/Programming-Only*)
+  *System/Configuration/Programming-Only*).
 
 - [portal, lib] *Security fixes*: the Portal authentication cookie
   (`auth_tkt`) is now always issued with the `HttpOnly` and `SameSite`
@@ -90,7 +90,7 @@ Some features of this document's layout were inspired by
   options*) as well as some restricted (for-privileged-users-only) ones.
 
 - [rest api, portal, lib] Fixed a deadlock in the inter-process
-  synchronization algorithm used by the *pickle cache* mechanism
+  synchronization machinery used by the *pickle cache* mechanism
   (a part of the Auth API's *prefetching* mechanism), and made certain
   improvements to it, including *security*-related ones.
 
@@ -189,7 +189,7 @@ Some features of this document's layout were inspired by
   /`effective_principals()` now delegate to `BaseUserAuthenticationPolicy`
   instead of the raw Pyramid AuthTkt policy, so that stale cookies of
   blocked/deleted users no longer satisfy `permission='auth'`. (The change
-  is related to a *security fix* described in the *General Audience Stuff`
+  is related to a *security fix* described in the *General Audience Stuff*
   section above.)
 
 - [portal, rest api, lib, event db, config, etc/docker] REST API and
