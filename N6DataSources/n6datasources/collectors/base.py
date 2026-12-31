@@ -1080,7 +1080,7 @@ class BaseSimpleCollector(BaseTwoPhaseCollector):
 
     """
     The main base class for simple "one-shot" collectors, i.e., such ones
-    that are supposed to publish at most one AMQP message during the whole
+    that are supposed to publish at most one AMQP message during the entire
     collector run.
 
     When implementing a collector based on this class, the only methods
@@ -1410,25 +1410,26 @@ class BaseTimeOrderedRowsCollector(StatefulCollectorMixin, BaseTwoPhaseCollector
 
     ***
 
-    A very important requirement, concerning the data source itself,
-    is that values of the *time/order* field of any **new** (fresh) rows
+    The key expectation concerning the data source itself, is that
+    values of the *time/order* field of any **new** (fresh) rows
     encountered by the collector **must** be **greater than or equal to**
     the *time/order* field's values of all rows collected during any past
     runs of the collector (when we say that values are *greater than or
     equal to* we refer to comparing values already prepared with
     `clean_row_time()`).
 
-    When it is detected that *the data source does not satisfy* the
-    requirement described above:
+    When it is detected that *the data source does not satisfy* that
+    expectation, then:
 
     * if the value of the `row_count_mismatch_is_fatal` option is
-      false then a warning signalling row counts mismatch is logged
+      false, a warning signaling a row counts mismatch is logged,
       and the collector continues its work (**beware:** some rows may
       be lost, i.e., *never* collected);
 
     * if the value of the `row_count_mismatch_is_fatal` option is
-      true then a `ValueError` is raised (the collector's activity
-      is aborted; no rows are collected).
+      true, a `ValueError` is raised (the collector's activity is
+      aborted; no rows are collected, the collector's state is *not*
+      updated).
 
     For example, let's assume that a certain data source provided
     the following data:
@@ -1456,16 +1457,17 @@ class BaseTimeOrderedRowsCollector(StatefulCollectorMixin, BaseTwoPhaseCollector
     `5`-th one **could not** -- as it would be considered a row *from
     the past* (as being older that the aforementioned `3`-rd row).
     Indeed, the problem is with the data source itself: it does not
-    satisfy the requirement described above.
+    satisfy the expectation described above.
 
     ***
 
     One more thing concerning the original data from the data source:
-    while it is OK to have several rows with exact same values of the
-    time/order field, whole rows should be *unique* (if duplicates are
-    detected, a warning is logged or, if the `row_count_mismatch_is_fatal`
-    option is true, a `ValueError` is raised; in any case, there is *no
-    guarantee* that such surplus rows will be collected).
+    while it is OK to have several rows with exact same values of
+    the time/order field, every row as a whole should be *unique*
+    (if any duplicates are detected, a warning is logged or, if the
+    `row_count_mismatch_is_fatal` option is true, a `ValueError` is
+    raised; in any case, there is *no guarantee* that such surplus
+    rows will be collected).
     """
 
     config_spec_pattern = combined_config_spec('''
@@ -1691,7 +1693,7 @@ class BaseTimeOrderedRowsCollector(StatefulCollectorMixin, BaseTwoPhaseCollector
         * `should_row_be_used()` (has a sensible default implementation
           but, of course, can be overridden/extended in your subclass
           if needed) -- takes the given `row` and returns a boolean
-          value; if a false value is returned, the result of the whole
+          value; if a false value is returned, the result of the entire
           `extract_row_time()` call will be `None`, and calls of the
           further methods (that is, of `pick_raw_row_time()` and
           `clean_row_time()`) will *not* be made;
@@ -1700,8 +1702,8 @@ class BaseTimeOrderedRowsCollector(StatefulCollectorMixin, BaseTwoPhaseCollector
           -- takes the given `row` and extracts the raw value of its
           date-or-timestamp field, and then returns that raw value
           (typically, as a `str`); alternatively it can return `None`
-          (to indicate that the whole row should be ignored) -- then
-          the result of the whole `extract_row_time()` call will also
+          (to indicate that the entire row should be ignored) -- then
+          the result of the entire `extract_row_time()` call will also
           be `None`, and the call of `clean_row_time()` will *not* be
           made;
 
@@ -1710,8 +1712,8 @@ class BaseTimeOrderedRowsCollector(StatefulCollectorMixin, BaseTwoPhaseCollector
           cleans it (i.e., validates and normalizes -- in particular,
           converts to some target type, if needed), and then returns
           the cleaned value; alternatively it can return `None` (to
-          indicate that the whole row should be ignored); the returned
-          value will become the result of the whole `extract_row_time()`
+          indicate that the entire row should be ignored); the returned
+          value will become the result of the entire `extract_row_time()`
           call.
         """
         if not self.should_row_be_used(row):

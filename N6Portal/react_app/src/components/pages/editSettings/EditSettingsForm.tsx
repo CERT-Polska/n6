@@ -25,8 +25,8 @@ import { maxLength } from 'components/forms/validation/validators';
 import CustomFieldArray from 'components/shared/CustomFieldArray';
 import { prepareDefaultValues, prepareUpdatedValues, parseSubmitData } from 'components/pages/editSettings/utils';
 import { TApiResponse } from 'components/forms/utils';
-// import { noop } from 'utils/noop';
-import EditSettingsConfirmationModal from 'components/pages/editSettings/EditSettingsConfirmationModal';
+import FormConfirmationModal from 'components/forms/FormConfirmationModal';
+import EditSettingsComparison from 'components/pages/editSettings/EditSettingsComparison';
 
 interface IProps {
   currentSettings: IOrgConfig;
@@ -70,16 +70,15 @@ const EditSettingsForm: FC<IProps> = ({ currentSettings }) => {
     defaultValues: mergedDefaultValues // updatedValues are merged with defaultValues if changes are pending
   });
 
-  const { formState, handleSubmit, setValue, getValues, reset } = methods;
+  const { formState, handleSubmit, setValue, getValues, reset, watch } = methods;
 
   const { mutateAsync: sendOrgConfigData } = useMutation<IOrgConfig, AxiosError, FormData>((data) =>
     postOrgConfig(data)
   );
 
-  // extract names that should be used into dirty comparsion
-  const { org_id: _org_id, additional_comment: _additional_comment, ...settingFieldsNames } = defaultValues;
-  // check if settings were changed by looking for any of the settingFieldsNames in dirtyFields
-  const areSettingsChanged = Object.keys(settingFieldsNames).some((name) => name in formState.dirtyFields);
+  const currentValues = watch();
+  const settingsChanges = parseSubmitData(currentValues, defaultValues);
+  const areSettingsChanged = Object.keys(settingsChanges).some((key) => key !== 'additional_comment');
 
   // form should be disabled if there is an update request waiting for accept (or if it was sent and submitResponse is success)
   const isFormDisabled = !!currentSettings.update_info || submitResponse === 'success';
@@ -198,10 +197,12 @@ const EditSettingsForm: FC<IProps> = ({ currentSettings }) => {
             <div className="edit-settings-input-wrapper mb-5">
               <CustomFieldArray
                 name="org_user_logins"
+                duplicateCaseSensitive={false}
                 header={messages.edit_settings_header_users}
                 defaultValues={defaultValues.org_user_logins}
                 updatedValues={updatedValues?.org_user_logins}
                 label={`${messages.edit_settings_label_user}`}
+                entryFieldPlaceholder={`${messages.edit_settings_add_user}`}
                 validate={validateEmailNotRequired}
                 disabled={isFormDisabled}
               />
@@ -243,10 +244,12 @@ const EditSettingsForm: FC<IProps> = ({ currentSettings }) => {
             <div className="edit-settings-input-wrapper mb-3">
               <CustomFieldArray
                 name="notification_times"
+                duplicateCaseSensitive={true}
                 header={messages.edit_settings_header_notification_times}
                 defaultValues={defaultValues.notification_times}
                 updatedValues={updatedValues?.notification_times}
                 label={`${messages.edit_settings_label_notification_time}`}
+                entryFieldPlaceholder={`${messages.edit_settings_add_notification_time}`}
                 disabled={isFormDisabled}
                 validate={validateTime}
                 timeInput
@@ -262,10 +265,12 @@ const EditSettingsForm: FC<IProps> = ({ currentSettings }) => {
             <div className="edit-settings-input-wrapper mb-3">
               <CustomFieldArray
                 name="notification_emails"
+                duplicateCaseSensitive={false}
                 header={messages.edit_settings_header_email_addresses_for_notifications}
                 defaultValues={defaultValues.notification_emails}
                 updatedValues={updatedValues?.notification_emails}
                 label={`${messages.edit_settings_label_email_address_for_notifications}`}
+                entryFieldPlaceholder={`${messages.edit_settings_add_email_address_for_notifications}`}
                 validate={validateEmailNotRequired}
                 disabled={isFormDisabled}
                 tooltip={
@@ -281,10 +286,12 @@ const EditSettingsForm: FC<IProps> = ({ currentSettings }) => {
             <div className="edit-settings-input-wrapper mb-3">
               <CustomFieldArray
                 name="fqdns"
+                duplicateCaseSensitive={false}
                 header={messages.edit_settings_header_fqdns}
                 defaultValues={defaultValues.fqdns}
                 updatedValues={updatedValues?.fqdns}
                 label={`${messages.edit_settings_label_fqdn}`}
+                entryFieldPlaceholder={`${messages.edit_settings_add_fqdn}`}
                 validate={validateDomainNotRequired}
                 disabled={isFormDisabled}
                 tooltip={
@@ -299,10 +306,12 @@ const EditSettingsForm: FC<IProps> = ({ currentSettings }) => {
             <div className="edit-settings-input-wrapper mb-3">
               <CustomFieldArray
                 name="asns"
+                duplicateCaseSensitive={true}
                 header={messages.edit_settings_header_asns}
                 defaultValues={defaultValues.asns}
                 updatedValues={updatedValues?.asns}
                 label={`${messages.edit_settings_label_asn}`}
+                entryFieldPlaceholder={`${messages.edit_settings_add_asn}`}
                 validate={validateAsnNumber}
                 disabled={isFormDisabled}
                 tooltip={
@@ -317,10 +326,12 @@ const EditSettingsForm: FC<IProps> = ({ currentSettings }) => {
             <div className="edit-settings-input-wrapper mb-3">
               <CustomFieldArray
                 name="ip_networks"
+                duplicateCaseSensitive={true}
                 header={messages.edit_settings_header_ip_networks}
                 defaultValues={defaultValues.ip_networks}
                 updatedValues={updatedValues?.ip_networks}
                 label={`${messages.edit_settings_label_ip_network}`}
+                entryFieldPlaceholder={`${messages.edit_settings_add_ip_network}`}
                 validate={validateIpNetwork}
                 disabled={isFormDisabled}
                 tooltip={
@@ -389,15 +400,17 @@ const EditSettingsForm: FC<IProps> = ({ currentSettings }) => {
           draggable={false}
           enableMultiContainer={false}
         />
-        <EditSettingsConfirmationModal
+        <FormConfirmationModal
           show={showConfirmationModal}
           onHide={() => setShowConfirmationModal(false)}
           onConfirm={() => {
             sendDataToCorrect(dataToCorrect);
             setShowConfirmationModal(false);
           }}
-          currentSettings={currentSettings}
-          dataToCorrect={dataToCorrect}
+          comparisonElement={
+            <EditSettingsComparison currentSettings={currentSettings} newSettingsFormData={dataToCorrect} />
+          }
+          mode="edit-settings"
         />
       </div>
     </div>

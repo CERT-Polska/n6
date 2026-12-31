@@ -1,5 +1,6 @@
-# Copyright (c) 2013-2021 NASK. All rights reserved.
+# Copyright (c) 2013-2026 NASK. All rights reserved.
 
+import linecache
 import os
 import re
 import shutil
@@ -633,9 +634,14 @@ class TestMakeDebugMsg(unittest.TestCase):
     def test_make_condensed_debug_msg_exc_info(self):
         """ Test handling exc_info param. """
 
+        code_quoting_available = bool(linecache.getline(__file__, 1))
+        expected_code_regex = (r"raise ValueError\('ValueError msg'\).+"
+                               if code_quoting_available else '')
+
         # Full debug message
-        full_debug_msg = re.compile(r"^\[.+@.+\] ValueError:.+ValueError msg.+raise ValueError"
-                                    r"\('ValueError msg'\).+test_common_helpers.+[`\]]$")
+        full_debug_msg = re.compile(r"^\[.+@.+\] ValueError:.+ValueError msg.+"
+                                    + expected_code_regex +
+                                    r"test_common_helpers.+[`\]]$")
         test_full_debug_msg = make_condensed_debug_msg((ValueError,
                                                         'ValueError msg',
                                                         self.sample_traceback))
@@ -673,8 +679,8 @@ class TestMakeDebugMsg(unittest.TestCase):
         try:
             raise ValueError('ValueError msg')
         except ValueError:
-            except_debug_msg = re.compile(r"^\[.+@.+\] ValueError:.+ValueError msg.+raise "
-                                          r"ValueError\('ValueError msg'\).+"
+            except_debug_msg = re.compile(r"^\[.+@.+\] ValueError:.+ValueError msg.+"
+                                          + expected_code_regex +
                                           r"test_common_helpers.+[`\]]$")
             test_except_debug_msg = make_condensed_debug_msg()
             self.assertTrue(except_debug_msg.findall(test_except_debug_msg))
@@ -822,13 +828,17 @@ class TestDumpDebugMsg(unittest.TestCase):
         mock_stdout.reset_mock()
 
         # Test while handling exception
+        code_quoting_available = bool(linecache.getline(__file__, 1))
+        expected_code_regex = (r"raise ValueError\(\\?'ValueError msg\\?'\).+"
+                               if code_quoting_available else '')
         try:
             raise ValueError('ValueError msg')
         except ValueError:
             # Dump exception debug msg to stdout
             exc_stdout_msg = re.compile(r"\\nstdout\\n\\nCONDENSED DEBUG INFO: \[.+\] \[.+@.+\] "
-                                        r"ValueError:.+ValueError msg.+raise ValueError"
-                                        r"\(\\?'ValueError msg\\?'\).+test_common_helpers.+`")
+                                        r"ValueError:.+ValueError msg.+"
+                                        + expected_code_regex +
+                                        r"test_common_helpers.+`")
             dump_condensed_debug_msg(header='stdout', stream=sys.stdout)
             stdout_call = str(list(mock_stdout.mock_calls)[0])
             self.assertRegex(text=stdout_call,
@@ -837,8 +847,9 @@ class TestDumpDebugMsg(unittest.TestCase):
 
             # Dump exception debug msg to stderr
             exc_stderr_msg = re.compile(r"\\nstderr\\n\\nCONDENSED DEBUG INFO: \[.+\] \[.+@.+\] "
-                                        r"ValueError:.+ValueError msg.+raise ValueError"
-                                        r"\(\\?'ValueError msg\\?'\).+test_common_helpers.+`")
+                                        r"ValueError:.+ValueError msg.+"
+                                        + expected_code_regex +
+                                        r"test_common_helpers.+`")
             dump_condensed_debug_msg(header='stderr', stream=sys.stderr)
             stderr_call = str(list(mock_stderr.mock_calls)[0])
             self.assertRegex(text=stderr_call,

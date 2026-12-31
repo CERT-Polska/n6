@@ -5,8 +5,19 @@ ENV TERM xterm
 ENV DEBIAN_FRONTEND noninteractive
 
 RUN apt-get update && \
-	apt-get install -y \
-	mariadb-plugin-rocksdb && \
+    # Next step is related to the *eMudhra CA* problem
+    # (see: https://emudhra.we-have-a-problem.com/):
+    # * let us explicitly install the `ca-certificates`
+    #   package, ensuring it is in a secure version
+    apt-get install -y ca-certificates && \
+    apt-get upgrade -y && \
+    apt-get install -y mariadb-plugin-rocksdb && \
+    # * just in case, ensure no insecure certificates
+    sed -i \
+        -e 's|^mozilla/emSign_ECC_Root_CA_-_G3.crt|!&|' \
+        -e 's|^mozilla/Comodo_AAA_Services_root.crt|!&|' \
+        /etc/ca-certificates.conf && update-ca-certificates && \
+    apt-get clean && \
     rm -rf /var/cache/apt/lists/*
 
 RUN ["/bin/bash", "-c", "rm -rf /etc/mysql/conf.d/*"]

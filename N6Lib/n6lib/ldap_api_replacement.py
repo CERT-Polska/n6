@@ -1,4 +1,4 @@
-# Copyright (c) 2013-2025 NASK. All rights reserved.
+# Copyright (c) 2013-2026 NASK. All rights reserved.
 # + Some portions of the code in of this module (namely, those methods
 #   of the `LdapAPI` class which have a "Copied from: ..." comments in
 #   their docstrings) were copied from the *python-ldap* library
@@ -25,7 +25,6 @@ from typing import (
 from pyramid.decorator import reify
 from sqlalchemy import text as sqla_text
 from sqlalchemy.orm import sessionmaker
-from sqlalchemy.orm.exc import NoResultFound
 
 from n6lib.auth_db import models
 from n6lib.class_helpers import (
@@ -36,7 +35,6 @@ from n6lib.common_helpers import (
     EMAIL_OVERRESTRICTED_SIMPLE_REGEX,
     ascii_str,
     as_unicode,
-    splitlines_asc,
 )
 from n6lib.datetime_helpers import (
     datetime_utc_normalize,
@@ -650,6 +648,8 @@ class LdapAPI(SQLAuthDBConfigMixin):
         >>> cls = LdapAPI
         >>> cls._check_dn_rdn_consistency('foo=bar,dc=n6,dc=cert,dc=pl', {
         ...     'foo': ['bar']})
+        >>> cls._check_dn_rdn_consistency('foo=bar\\+spam,dc=n6,dc=cert,dc=pl', {
+        ...     'foo': ['bar+spam']})
         >>> cls._check_dn_rdn_consistency('foo=bar,dc=n6,dc=cert,dc=pl', {
         ...     'foo': ['bar'], 'irrelevant': ['stuff']})
 

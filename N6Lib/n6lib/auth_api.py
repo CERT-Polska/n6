@@ -2339,7 +2339,7 @@ class _DataPreparer:
 
         email_notification_addresses = get_attr_value_list(org, 'n6email-notifications-address')
         if not email_notification_addresses:
-            LOGGER.warning('No notification email addresses for org id %a', org_id)
+            LOGGER.info('No notification email addresses for org id %a', org_id)
 
         email_notification_times = []
         for time in get_attr_value_list(org, 'n6email-notifications-times'):
@@ -2350,7 +2350,7 @@ class _DataPreparer:
                     'Incorrect format of notification time %a for org id %a (%s)',
                     time, org_id, make_exc_ascii_str(exc))
         if not email_notification_times:
-            LOGGER.warning('No notification times for org id %a', org_id)
+            LOGGER.info('No notification times for org id %a', org_id)
 
         result = {
             'name': name,
@@ -2894,21 +2894,28 @@ class _InterprocessPrefetchingSynchronizer:
     def __init__(self, pickle_file_path, min_safe_job_duration):
         assert (isinstance(pickle_file_path, pathlib.Path) and pickle_file_path.name)
         assert isinstance(min_safe_job_duration, (float, int))
+
         self._min_safe_job_duration = min_safe_job_duration
         self._pickle_file_path = pickle_file_path
+
         self._getjob_lock = self._make_lock('GETJOB')
         self._job_lock = self._make_lock('JOB')
         self._activity_lock = self._make_lock('ACTIVITY')
+        self._postjob_lock = self._make_lock('POSTJOB')
         self._outcome_lock = self._make_lock('OUTCOME')
+
+        self._all_locks = [
+            self._getjob_lock,
+            self._job_lock,
+            self._activity_lock,
+            self._postjob_lock,
+            self._outcome_lock,
+        ]
 
     def __repr__(self):
         return (f'<{self.__class__.__qualname__}'
                 f'({self._min_safe_job_duration!r}, {self._pickle_file_path!r}) '
-                f'with locks: '
-                f'{self._getjob_lock}, '
-                f'{self._job_lock}, '
-                f'{self._activity_lock}, '
-                f'{self._outcome_lock}>')
+                f'with locks: {", ".join(map(str, self._all_locks))}>')
 
     def __enter__(self):
         if self._is_any_lock_acquired_by_us():
@@ -2948,6 +2955,7 @@ class _InterprocessPrefetchingSynchronizer:
             assert not self._getjob_lock.acquired_by_us
             assert not self._job_lock.acquired_by_us
             assert self._activity_lock.shared
+            assert not self._postjob_lock.acquired_by_us
             assert self._outcome_lock.shared or not self._outcome_lock.acquired_by_us
 
             return self
@@ -2965,39 +2973,49 @@ class _InterprocessPrefetchingSynchronizer:
         assert not self._getjob_lock.acquired_by_us
         assert not self._job_lock.acquired_by_us
         assert self._activity_lock.shared
+        assert not self._postjob_lock.acquired_by_us
         assert self._outcome_lock.shared or not self._outcome_lock.acquired_by_us
-
-        # (Let us release the *OUTCOME* lock if we have acquired it...)
-        self._outcome_lock.release()
 
         # Let us attempt to get the job of loading and pickling...
         self._getjob_lock.acquire()
-        if self._job_lock.acquire(nonblocking=True):
-            self._getjob_lock.release()
-            # OK, we (the current process) got the job! None of the
-            # other engaged processes (if any) can be here now, only
-            # us...
+        if self._postjob_lock.acquire(shared=True, nonblocking=True):
+            if self._job_lock.acquire(nonblocking=True):
+                self._postjob_lock.release()
+                self._getjob_lock.release()
+                # OK, we (the current process) got the job! None of the
+                # other engaged processes (if any) can be here now, only
+                # us...
 
-            # So let us wait until *each* of those processes is outside
-            # its synchronizer's `with` block -- either sleeping before
-            # its next prefetching run or already being blocked in its
-            # synchronizer's `__enter__()` (on the *JOB* lock we just
-            # acquired using the *exclusive* mode).
-            # (**Technical detail:** below we switch the mode of the
-            # *ACTIVITY* lock from *shared* to *exclusive*; that will
-            # make us wait until *all* other engaged processes reach
-            # their synchronizers' `__exit__()`...)
-            self._activity_lock.acquire()
+                # So let us wait until *each* of those processes is outside
+                # its synchronizer's `with` block -- either sleeping before
+                # its next prefetching run or already being blocked in its
+                # synchronizer's `__enter__()` (on the *JOB* lock we just
+                # acquired using the *exclusive* mode).
+                # (**Technical detail:** below we switch the mode of the
+                # *ACTIVITY* lock from *shared* to *exclusive*; that will
+                # make us wait until *all* other engaged processes reach
+                # their synchronizers' `__exit__()`...)
+                self._activity_lock.acquire()
 
-            # (Switching the *ACTIVITY* lock's mode back to *shared*.)
-            self._activity_lock.acquire(shared=True)
+                # (Switching the *ACTIVITY* lock's mode back to *shared*.)
+                self._activity_lock.acquire(shared=True)
 
-            # Now, as for us, we are ready to start the actual job of
-            # loading and pickling fresh data!
-            return True
+                assert not self._getjob_lock.acquired_by_us
+                assert self._job_lock.acquired_by_us and not self._job_lock.shared
+                assert self._activity_lock.shared
+                assert not self._postjob_lock.acquired_by_us
+                assert self._outcome_lock.shared or not self._outcome_lock.acquired_by_us
+
+                # Now, as for us, we are ready to start the actual job of
+                # loading and pickling fresh data!
+                return True
+
+            self._postjob_lock.release()
+        self._getjob_lock.release()
 
         # OK, some other process got the job of loading and pickling...
-        self._getjob_lock.release()
+        # As for us, we will `__exit__()` the synchronizer context now
+        # (releasing any locks still acquired by us).
         return False
 
     def wait_giving_others_chance_to_unpickle(self, job_duration):
@@ -3008,7 +3026,8 @@ class _InterprocessPrefetchingSynchronizer:
         assert not self._getjob_lock.acquired_by_us
         assert self._job_lock.acquired_by_us and not self._job_lock.shared
         assert self._activity_lock.shared
-        assert not self._outcome_lock.acquired_by_us
+        assert not self._postjob_lock.acquired_by_us
+        assert self._outcome_lock.shared or not self._outcome_lock.acquired_by_us
 
         assert isinstance(job_duration, (float, int))
 
@@ -3023,12 +3042,21 @@ class _InterprocessPrefetchingSynchronizer:
         # acquired by us) -- so, now, let us allow them to proceed...
         LOGGER.info("Now, let's give other processes a chance to "
                     "unpickle the fresh root node pickled by us...")
+        self._getjob_lock.acquire()
         self._job_lock.release()
+        # (Preventing designation of any new job until we are done here.)
+        self._postjob_lock_acquire_in_exclusive_mode_immediately()
+        self._getjob_lock.release()
 
-        # ...and let us wait until they unpickle the data (*root node*)
-        # being the outcome of the job.
+        # ...and let us wait until those other processes unpickle the
+        # fresh data (*root node*) that is the outcome of the finished
+        # job.
         self._outcome_lock.acquire()
         self._outcome_lock.release()
+
+        # OK, everything should have been done. Now we will `__exit__()`
+        # the synchronizer context (releasing any locks still acquired
+        # by us).
 
     #
     # Internal helpers
@@ -3037,23 +3065,13 @@ class _InterprocessPrefetchingSynchronizer:
         return _FileBasedInterprocessLock(self._pickle_file_path, label)
 
     def _is_any_lock_acquired_by_us(self):
-        return (self._getjob_lock.acquired_by_us or
-                self._job_lock.acquired_by_us or
-                self._activity_lock.acquired_by_us or
-                self._outcome_lock.acquired_by_us)
+        return any(lock.acquired_by_us for lock in self._all_locks)
 
     def _release_all_locks(self):
         try:
-            try:
-                try:
-                    try:
-                        self._outcome_lock.release()
-                    finally:
-                        self._activity_lock.release()
-                finally:
-                    self._job_lock.release()
-            finally:
-                self._getjob_lock.release()
+            with contextlib.ExitStack() as es:
+                for lock in self._all_locks:
+                    es.callback(lock.release)
         except KeyboardInterrupt:
             raise
         except BaseException as exc:
@@ -3079,19 +3097,48 @@ class _InterprocessPrefetchingSynchronizer:
             raise RuntimeError(f'this is unexpected: failed to acquire '
                                f'the {self._activity_lock} lock')
 
+    def _postjob_lock_acquire_in_exclusive_mode_immediately(self):
+        # Thanks to this, no new job can be attempted to be designated
+        # before the process that just finished the (previous) job has
+        # finished waiting until all other processes unpickle the fresh
+        # data.
+        if not self._postjob_lock.acquire(nonblocking=True):
+            # (Here, the *POSTJOB* lock should have been able to be
+            # acquired without blocking, i.e., immediately. If -- for
+            # any reason -- this could not be done, we prefer an
+            # explicit error rather than a blocking operation...)
+            raise RuntimeError(f'this is unexpected: failed to acquire '
+                               f'the {self._postjob_lock} lock')
+
 
 class _FileBasedInterprocessLock:
 
     # (Note that the implementation of this interprocess lock is *not*
     # -- and does *not* need to be -- thread-safe.)
 
-    def __init__(self, base_path, label):
+    def __init__(self, base_path, label, *, permission_mode=0o600):
         assert isinstance(base_path, pathlib.Path) and base_path.name
         assert isinstance(label, str) and label and label.isascii()
         self._base_path = base_path
         self._label = label
         self._file = None
         self._shared = False
+        self._ensure_desired_file_type_and_permission_mode(permission_mode)
+
+    def _ensure_desired_file_type_and_permission_mode(self, permission_mode):
+        path = self.path
+        flags = os.O_CREAT | os.O_WRONLY | os.O_EXCL
+        try:
+            fd = os.open(path, flags, permission_mode)
+        except FileExistsError:
+            pass
+        else:
+            os.close(fd)
+            return
+        if path.is_file() and not path.is_symlink():
+            path.chmod(permission_mode)
+            return
+        raise RuntimeError(f'{str(path)!a} is not a regular file')
 
     @property
     def path(self):

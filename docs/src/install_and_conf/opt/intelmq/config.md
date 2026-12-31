@@ -6,7 +6,7 @@ Make sure you have the `N6DataPipeline` package installed (in an already
 activated Python *virtual environment*!):
 
 ```bash
-(env)$ ./do_setup.py -u N6DataPipeline
+(env)$ ./do_setup.py N6DataPipeline
 ```
 
 ## _IntelMQ_ Package
@@ -15,7 +15,7 @@ Install the `intelmq` package from PyPI. For the best compatibility,
 install the `3.0.2` version, which is the last version tested.
 
 ```bash
-(env)$ pip install intelmq
+(env)$ uv pip install intelmq
 (env)$ useradd -d /opt/intelmq -U -s /bin/bash intelmq
 $ sudo intelmqsetup
 ```

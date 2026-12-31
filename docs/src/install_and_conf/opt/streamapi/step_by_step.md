@@ -163,7 +163,7 @@ Definition: federation-upstream-set: all
 $ /usr/bin/python3.11 -m venv venv-n6datapipeline
 $ source venv-n6datapipeline/bin/activate
 (venv-n6datapipeline) $ cd n6
-(venv-n6datapipeline) $ ./do_setup.py -u N6DataPipeline
+(venv-n6datapipeline) $ ./do_setup.py N6DataPipeline
 ```
 
 #### Create n6 configuration
@@ -282,7 +282,7 @@ class = n6lib.log_helpers.NoTracebackCutFormatter
 $ /usr/bin/python3.11 -m venv venv-n6brokerauthapi
 $ source venv-n6brokerauthapi/bin/activate
 (venv-n6brokerauthapi) $ cd n6
-(venv-n6brokerauthapi) $ ./do_setup.py -u N6BrokerAuthApi
+(venv-n6brokerauthapi) $ ./do_setup.py N6BrokerAuthApi
 ```
 
 * Create configuration for the n6 Broker Auth Api

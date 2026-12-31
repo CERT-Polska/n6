@@ -114,6 +114,80 @@ describe('parseSubmitData', () => {
     };
     expect(parseSubmitData(data, defaultValues)).toStrictEqual(expected);
   });
+
+  it('ignores whitespace and empty placeholders when comparing array settings', () => {
+    const defaultValues: TEditSettingsForm = {
+      org_id: 'org',
+      actual_name: 'Organization',
+      org_user_logins: [],
+      asns: [],
+      fqdns: [{ value: 'example.com' }],
+      ip_networks: [],
+      notification_enabled: false,
+      notification_language: 'en',
+      notification_emails: [],
+      notification_times: [],
+      additional_comment: ''
+    };
+    const data: TEditSettingsForm = {
+      ...defaultValues,
+      fqdns: [{ value: ' example.com ' }, { value: '' }],
+      notification_times: [{ value: '__:__' }]
+    };
+
+    expect(parseSubmitData(data, defaultValues)).toStrictEqual({});
+  });
+
+  it('trims array values and excludes empty placeholders from serialized settings', () => {
+    const defaultValues: TEditSettingsForm = {
+      org_id: 'org',
+      actual_name: 'Organization',
+      org_user_logins: [],
+      asns: [],
+      fqdns: [],
+      ip_networks: [],
+      notification_enabled: false,
+      notification_language: 'en',
+      notification_emails: [],
+      notification_times: [],
+      additional_comment: ''
+    };
+    const data: TEditSettingsForm = {
+      ...defaultValues,
+      fqdns: [{ value: ' example.com ' }, { value: '' }],
+      notification_times: [{ value: '__:__' }, { value: ' 08:00 ' }]
+    };
+
+    expect(parseSubmitData(data, defaultValues)).toStrictEqual({
+      fqdns: 'example.com',
+      notification_times: '08:00'
+    });
+  });
+
+  it('excludes empty user-login placeholders when calculating additions and removals', () => {
+    const defaultValues: TEditSettingsForm = {
+      org_id: 'org',
+      actual_name: 'Organization',
+      org_user_logins: [{ value: 'old@example.com' }, { value: 'removed@example.com' }],
+      asns: [],
+      fqdns: [],
+      ip_networks: [],
+      notification_enabled: false,
+      notification_language: 'en',
+      notification_emails: [],
+      notification_times: [],
+      additional_comment: ''
+    };
+    const data: TEditSettingsForm = {
+      ...defaultValues,
+      org_user_logins: [{ value: ' old@example.com ' }, { value: 'new@example.com' }, { value: '' }]
+    };
+
+    expect(parseSubmitData(data, defaultValues)).toStrictEqual({
+      added_user_logins: 'new@example.com',
+      removed_user_logins: 'removed@example.com'
+    });
+  });
 });
 
 describe('getMissingFields', () => {

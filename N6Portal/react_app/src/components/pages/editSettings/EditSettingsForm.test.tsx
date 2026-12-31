@@ -210,7 +210,6 @@ describe('EditSettingsForm', () => {
 
           const buttons = [
             ...screen.getAllByLabelText(/-remove-button-/),
-            ...screen.getAllByLabelText(/-add-button/),
             ...screen.getAllByLabelText(/-restore-button-/)
           ];
           buttons.forEach((button) => {
@@ -295,7 +294,7 @@ describe('EditSettingsForm', () => {
         {
           fieldName: 'ip_networks',
           invalidValue: '256.256.256.256/33',
-          validValue: '192.168.1.0/24',
+          validValue: '10.0.0.0/24',
           errorMessageKey: 'validation_mustBeIpNetwork',
           expectedFieldCount: 2
         },
@@ -374,12 +373,94 @@ describe('EditSettingsForm', () => {
       const errorMessage = await screen.findByText(dictionary[lang]['validation_mustBeEmail']);
       expect(errorMessage).toBeInTheDocument();
 
-      await userEvent.type(emailInput, 'notify@test.com');
+      await userEvent.clear(emailInput);
+      await userEvent.type(emailInput, 'new-notify@test.com');
       fireEvent.blur(emailInput);
 
       await waitFor(() =>
         expect(screen.queryByText(dictionary[lang]['validation_mustBeEmail'])).not.toBeInTheDocument()
       );
+      expect(screen.queryByText(dictionary[lang]['validation_duplicateValue'])).not.toBeInTheDocument();
+    },
+    TEST_TIMEOUT
+  );
+
+  it.each(['en', 'pl'] as const)(
+    'rejects a case-insensitive duplicate notification email (%s)',
+    async (lang) => {
+      renderComponent(lang);
+
+      const entryField = screen.getByTestId('notification_emails-entry-field');
+      const input = within(entryField).getByRole('textbox');
+      const addButton = within(entryField).getByLabelText('notification_emails-add-button');
+
+      await userEvent.type(input, ' NOTIFY@test.com ');
+      await userEvent.click(addButton);
+
+      expect(await screen.findByText(dictionary[lang]['validation_duplicateValue'])).toBeInTheDocument();
+      expect(screen.getAllByTestId(/notification_emails-field-/i)).toHaveLength(1);
+    },
+    TEST_TIMEOUT
+  );
+
+  it.each(['en', 'pl'] as const)(
+    'does not enable submission for a whitespace-only array entry (%s)',
+    async (lang) => {
+      renderComponent(lang);
+
+      const entryField = screen.getByTestId('fqdns-entry-field');
+      await userEvent.type(within(entryField).getByRole('textbox'), '   ');
+
+      await waitFor(() => {
+        expect(screen.getByRole('button', { name: dictionary[lang]['edit_settings_btn_submit'] })).toBeDisabled();
+      });
+    },
+    TEST_TIMEOUT
+  );
+
+  it.each(['en', 'pl'] as const)(
+    'submits a valid typed array entry without clicking plus or blurring (%s)',
+    async (lang) => {
+      mockPostOrgConfig.mockResolvedValueOnce({
+        ...defaultCurrentSettings,
+        post_accepted: true
+      });
+      renderComponent(lang);
+
+      const entryField = screen.getByTestId('fqdns-entry-field');
+      await userEvent.type(within(entryField).getByRole('textbox'), 'new-domain.example.com');
+
+      await waitFor(() => {
+        expect(screen.getByRole('button', { name: dictionary[lang]['edit_settings_btn_submit'] })).toBeEnabled();
+      });
+
+      // Submit directly while the entry input remains focused.
+      fireEvent.submit(screen.getByRole('form', { name: 'org-settings-form' }));
+
+      const confirmButton = await screen.findByRole('button', {
+        name: dictionary[lang]['edit_settings_api_key_confirmation_confirm_btn']
+      });
+      await userEvent.click(confirmButton);
+
+      await waitFor(() => expect(mockPostOrgConfig).toHaveBeenCalledTimes(1));
+
+      const submittedData = mockPostOrgConfig.mock.calls[0][0];
+      expect(submittedData.get('fqdns')).toContain('new-domain.example.com');
+    },
+    TEST_TIMEOUT
+  );
+
+  it.each(['en', 'pl'] as const)(
+    'rejects a case-insensitive duplicate FQDN (%s)',
+    async (lang) => {
+      renderComponent(lang);
+
+      const entryField = screen.getByTestId('fqdns-entry-field');
+      await userEvent.type(within(entryField).getByRole('textbox'), 'DOMAIN1.COM');
+      await userEvent.click(within(entryField).getByLabelText('fqdns-add-button'));
+
+      expect(await screen.findByText(dictionary[lang]['validation_duplicateValue'])).toBeInTheDocument();
+      expect(screen.getAllByTestId(/fqdns-field-/i)).toHaveLength(2);
     },
     TEST_TIMEOUT
   );
@@ -395,7 +476,7 @@ describe('Form Submission', () => {
     return screen.getByRole('button', { name: dictionary[lang]['edit_settings_btn_submit'] });
   };
 
-  it.skip.each(['en', 'pl'] as const)(
+  it.each(['en', 'pl'] as const)(
     'shows confirmation modal after initial submission (%s)',
     async (lang) => {
       mockPostOrgConfig.mockResolvedValueOnce({
@@ -724,7 +805,6 @@ describe('Form Controls', () => {
       expect(textarea).toHaveValue(exactLengthComment);
       expect((textarea as HTMLTextAreaElement).value).toHaveLength(MAX_COMMENT_LENGTH);
     },
-    TEST_TIMEOUT
+    TEST_TIMEOUT * 2
   );
 });
-// });

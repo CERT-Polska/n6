@@ -1,57 +1,13 @@
 import { FC } from 'react';
 import difference from 'lodash/difference';
 import { IOrgConfig } from 'api/orgConfig/types';
-import { ReactComponent as RightArrow } from 'images/right_arrow.svg';
 import { useTypedIntl } from 'utils/useTypedIntl';
+import { ElementsComparisonArrow, ElementsComparisonDifferences } from 'components/forms/FormComparisonComponents';
 
 interface IProps {
   currentSettings: IOrgConfig;
   newSettingsFormData: FormData;
 }
-
-interface IArrowProps {
-  to: string | null;
-  from: string | null;
-  label: string;
-  parseItem: (item: string | undefined | null) => string;
-}
-
-interface IDifferenceProps {
-  added: string[] | null;
-  removed: string[] | null;
-  label: string;
-}
-
-const ElementsComparisonArrow: FC<IArrowProps> = ({ to, from, label, parseItem }) => {
-  return (
-    <>
-      <div className="edit-settings-comparison-header">{`${label}: `}</div>
-      <div className="edit-settings-comparison-arrow-row">
-        <div>{parseItem(from)}</div>
-        <div className="edit-settings-comparison-arrow">
-          <RightArrow className="mx-2" />
-        </div>
-        <div>{parseItem(to)}</div>
-      </div>
-    </>
-  );
-};
-
-const ElementsComparisonDifferences: FC<IDifferenceProps> = ({ added, removed, label }) => {
-  return (
-    <>
-      <div className="edit-settings-comparison-header">{`${label}: `}</div>
-      <div className="edit-settings-comparison-difference-row">
-        {added?.length ? (
-          <ul className="edit-settings-comparison-added">{added?.map((item, key) => <li key={key}>{item}</li>)}</ul>
-        ) : null}
-        {removed?.length ? (
-          <ul className="edit-settings-comparison-removed">{removed?.map((item, key) => <li key={key}>{item}</li>)}</ul>
-        ) : null}
-      </div>
-    </>
-  );
-};
 
 const singularValueAllowedFields = ['org_id', 'actual_name', 'notification_enabled', 'notification_language'];
 
@@ -78,7 +34,7 @@ const EditSettingsComparison: FC<IProps> = ({ currentSettings, newSettingsFormDa
   const removedUsers = newSettings.removed_user_logins ? newSettings.removed_user_logins.toString().split(',') : null;
 
   return (
-    <div className="edit-settings-comparison" style={{ overflow: 'auto' }}>
+    <div className="form-comparison" style={{ overflow: 'auto' }}>
       {Object.keys(newSettings).map((formKey) => {
         const label = titles[formKey as keyof typeof titles];
         if (label === undefined) return;
@@ -127,7 +83,3 @@ const EditSettingsComparison: FC<IProps> = ({ currentSettings, newSettingsFormDa
 };
 
 export default EditSettingsComparison;
-
-// space each row evenly for 2 or 3 elements
-// for arrow make each element to align to left or right based on its side
-// for difference make ul elements to be either pluses or minuses

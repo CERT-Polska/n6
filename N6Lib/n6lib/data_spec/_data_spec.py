@@ -1,4 +1,4 @@
-# Copyright (c) 2013-2025 NASK. All rights reserved.
+# Copyright (c) 2013-2026 NASK. All rights reserved.
 
 
 # Terminology: some definitions and synonyms
@@ -31,9 +31,9 @@
 #      attribute of *data spec*; the name of such attribute is referred
 #      to as *field key* or *field name* -- see below)
 #
-#   [NOTE, however, that the word `field` may have also completely
-#    different meaning: referring just to an *event attribute* (see:
-#    https://n6.readthedocs.io/usage/restapi/#event-attributes)
+#   [NOTE, however, that the word `field` in the *n6* context may also
+#    have a different meaning: referring just to an *event attribute*
+#    (see: https://n6.readthedocs.io/usage/restapi/#event-attributes)
 #    -- taken as an abstract entity or when referring to some concrete
 #    data, especially to an item of a *raw/cleaned param/result dict*
 #    (see below), or to an item of a RecordDict, or to an item of a
@@ -210,6 +210,21 @@ LOGGER = get_logger(__name__)
 
 
 
+def not_param(
+    field_factory,
+    *additional_info,
+    func='key_not_query',
+    **kwargs,
+):
+    return {
+        'not': field_factory(
+            in_params=('optional', *additional_info),
+            custom_info=dict(func=func),
+            **kwargs,
+        ),
+    }
+
+
 class N6DataSpec(DataSpec):
 
     #
@@ -221,29 +236,47 @@ class N6DataSpec(DataSpec):
     id = MD5FieldForN6(
         in_params=('optional', 'unrestricted'),
         in_result=('required', 'unrestricted'),
+        extra_params=not_param(
+            MD5FieldForN6, 'unrestricted',
+        ),
     )
 
     source = SourceFieldForN6(
         in_params=('optional', 'anonymized'),
         in_result=('required', 'anonymized'),
+        extra_params=not_param(
+            SourceFieldForN6, 'anonymized',
+        ),
     )
 
     restriction = UnicodeEnumFieldForN6(
         in_params='optional',
         in_result=('required', 'unrestricted'),
         enum_values=RESTRICTION_ENUMS,
+        extra_params=not_param(
+            UnicodeEnumFieldForN6,
+            enum_values=RESTRICTION_ENUMS,
+        ),
     )
 
     confidence = UnicodeEnumFieldForN6(
         in_params=('optional', 'unrestricted'),
         in_result=('required', 'unrestricted'),
         enum_values=CONFIDENCE_ENUMS,
+        extra_params=not_param(
+            UnicodeEnumFieldForN6, 'unrestricted',
+            enum_values=CONFIDENCE_ENUMS,
+        ),
     )
 
     category = UnicodeEnumFieldForN6(
         in_params=('optional', 'unrestricted'),
         in_result=('required', 'unrestricted'),
         enum_values=CATEGORY_ENUMS,
+        extra_params=not_param(
+            UnicodeEnumFieldForN6, 'unrestricted',
+            enum_values=CATEGORY_ENUMS,
+        ),
     )
 
     modified = DateTimeFieldForN6(
@@ -310,10 +343,17 @@ class N6DataSpec(DataSpec):
         in_result=None,
 
         extra_params=dict(
+            **not_param(
+                IPv4FieldForN6, 'unrestricted',
+            ),
             net=IPv4NetFieldForN6(
                 in_params=('optional', 'unrestricted'),
                 custom_info=dict(
                     func='ip_net_query',
+                ),
+                extra_params=not_param(
+                    IPv4NetFieldForN6, 'unrestricted',
+                    func='ip_net_not_query'
                 ),
             ),
         ),
@@ -324,11 +364,17 @@ class N6DataSpec(DataSpec):
     asn = ASNFieldForN6(
         in_params=('optional', 'unrestricted'),
         in_result=None,
+        extra_params=not_param(
+            ASNFieldForN6, 'unrestricted',
+        ),
     )
 
     cc = CCFieldForN6(
         in_params=('optional', 'unrestricted'),
         in_result=None,
+        extra_params=not_param(
+            CCFieldForN6, 'unrestricted',
+        ),
     )
 
 
@@ -372,12 +418,19 @@ class N6DataSpec(DataSpec):
     replaces = MD5FieldForN6(
         in_params=('optional', 'unrestricted'),
         in_result=('optional', 'unrestricted'),
+        extra_params=not_param(
+            MD5FieldForN6, 'unrestricted',
+        ),
     )
 
     status = UnicodeEnumFieldForN6(
         in_params=('optional', 'unrestricted'),
         in_result=('optional', 'unrestricted'),
         enum_values=STATUS_ENUMS,
+        extra_params=not_param(
+            UnicodeEnumFieldForN6, 'unrestricted',
+            enum_values=STATUS_ENUMS,
+        ),
     )
 
 
@@ -425,11 +478,17 @@ class N6DataSpec(DataSpec):
         # note: `dip` is *restricted* as a param but *anonymized* as a result item
         in_params='optional',
         in_result=('optional', 'anonymized'),
+        extra_params=not_param(
+            IPv4FieldForN6,
+        ),
     )
 
     dport = PortFieldForN6(
         in_params=('optional', 'unrestricted'),
         in_result=('optional', 'unrestricted'),
+        extra_params=not_param(
+            PortFieldForN6, 'unrestricted',
+        ),
     )
 
     email = EmailSimplifiedFieldForN6(
@@ -442,10 +501,17 @@ class N6DataSpec(DataSpec):
         in_result=('optional', 'unrestricted'),
 
         extra_params=dict(
+            **not_param(
+                DomainNameFieldForN6, 'unrestricted',
+            ),
             sub=DomainNameSubstringFieldForN6(
                 in_params=('optional', 'unrestricted'),
                 custom_info=dict(
                     func='like_query',
+                ),
+                extra_params=not_param(
+                    DomainNameSubstringFieldForN6, 'unrestricted',
+                    func='like_not_query',
                 ),
             ),
         ),
@@ -464,6 +530,9 @@ class N6DataSpec(DataSpec):
     md5 = MD5FieldForN6(
         in_params=('optional', 'unrestricted'),
         in_result=('optional', 'unrestricted'),
+        extra_params=not_param(
+            MD5FieldForN6, 'unrestricted',
+        ),
     )
 
     # TODO later (when supporting non-ASCII characters is no longer needed):
@@ -475,20 +544,33 @@ class N6DataSpec(DataSpec):
         max_length=255,
 
         extra_params=dict(
+            **not_param(
+                UnicodeLimitedFieldForN6, 'unrestricted',
+                max_length=255,
+            ),
             sub=UnicodeLimitedFieldForN6(
-                in_params='optional',
+                in_params='optional',          # maybe TODO: make `name.sub` unrestricted?
                 custom_info=dict(
                     func='like_query',
                 ),
                 max_length=255,
-            )
-        )
+                extra_params=not_param(
+                    UnicodeLimitedFieldForN6,  # maybe TODO: make `name.sub.not` unrestricted?
+                    func='like_not_query',
+                    max_length=255,
+                ),
+            ),
+        ),
     )
 
     origin = UnicodeEnumFieldForN6(
         in_params=('optional', 'unrestricted'),
         in_result=('optional', 'unrestricted'),
         enum_values=ORIGIN_ENUMS,
+        extra_params=not_param(
+            UnicodeEnumFieldForN6, 'unrestricted',
+            enum_values=ORIGIN_ENUMS,
+        ),
     )
 
     phone = UnicodeLimitedFieldForN6(
@@ -501,6 +583,10 @@ class N6DataSpec(DataSpec):
         in_params=('optional', 'unrestricted'),
         in_result=('optional', 'unrestricted'),
         enum_values=PROTO_ENUMS,
+        extra_params=not_param(
+            UnicodeEnumFieldForN6, 'unrestricted',
+            enum_values=PROTO_ENUMS,
+        ),
     )
 
     registrar = UnicodeLimitedFieldForN6(
@@ -512,22 +598,35 @@ class N6DataSpec(DataSpec):
     sha1 = SHA1FieldForN6(
         in_params=('optional', 'unrestricted'),
         in_result=('optional', 'unrestricted'),
+        extra_params=not_param(
+            SHA1FieldForN6, 'unrestricted',
+        ),
     )
 
     sha256 = SHA256FieldForN6(
         in_params=('optional', 'unrestricted'),
         in_result=('optional', 'unrestricted'),
+        extra_params=not_param(
+            SHA256FieldForN6, 'unrestricted',
+        ),
     )
 
     sport = PortFieldForN6(
         in_params=('optional', 'unrestricted'),
         in_result=('optional', 'unrestricted'),
+        extra_params=not_param(
+            PortFieldForN6, 'unrestricted',
+        ),
     )
 
     target = UnicodeLimitedFieldForN6(
         in_params=('optional', 'unrestricted'),
         in_result=('optional', 'unrestricted'),
         max_length=100,
+        extra_params=not_param(
+            UnicodeLimitedFieldForN6, 'unrestricted',
+            max_length=100,
+        ),
     )
 
     url = URLFieldForN6(
@@ -535,10 +634,17 @@ class N6DataSpec(DataSpec):
         in_result=('optional', 'unrestricted'),
 
         extra_params=dict(
+            **not_param(
+                URLFieldForN6, 'unrestricted',
+            ),
             sub=URLSubstringFieldForN6(
                 in_params=('optional', 'unrestricted'),
                 custom_info=dict(
                     func='like_query',
+                ),
+                extra_params=not_param(
+                    URLSubstringFieldForN6, 'unrestricted',
+                    func='like_not_query',
                 ),
             ),
             # *EXPERIMENTAL*
@@ -549,7 +655,7 @@ class N6DataSpec(DataSpec):
                 custom_info=dict(
                     func='url_b64_experimental_query',
                 ),
-            )
+            ),
         ),
     )
 
@@ -583,11 +689,17 @@ class N6DataSpec(DataSpec):
     rid = MD5FieldForN6(
         in_result='required',
         in_params='optional',
+        extra_params=not_param(
+            MD5FieldForN6,
+        ),
     )
 
     client = ClientFieldForN6(
         in_result='optional',
         in_params='optional',
+        extra_params=not_param(
+            ClientFieldForN6,
+        ),
     )
 
     ignored = FlagFieldForN6(
@@ -931,6 +1043,7 @@ class N6DataSpec(DataSpec):
         mapping = auth_api.get_anonymized_source_mapping()['reverse_mapping']
         return mapping.get(value)  # (note: the result can be None)
 
+    locals()['deanonymize_source.not'] = deanonymize_source
 
     #
     # Result value anonymizers (called in _result_anonymized() -- see below)
@@ -1255,4 +1368,7 @@ class N6InsideDataSpec(N6DataSpec):
 
     client = Ext(
         in_params=None,  # client is taken automatically from auth data
+        extra_params=Ext({
+            'not': Ext(in_params=None),
+        }),
     )

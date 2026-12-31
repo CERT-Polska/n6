@@ -7,6 +7,17 @@ pyjwt==1.7.*
 pyotp==2.3.*
 pyramid==1.10.*
 rt>=1.0.13,<2.0.0
+setuptools>=80,<82
 sqlalchemy==1.3.*
 
 -c docs-requirements.txt
+
+# This is related to the *eMudhra CA* problem
+# (see: https://emudhra.we-have-a-problem.com/).
+# Note that we use only some of these packages.
+certifi>=2026.10.19
+conda>=26.9.4
+pip>=26.2.2; python_version >= '3.10'
+pixi>=0.82.1
+sigstore>=4.5.1
+uv>=0.13.6

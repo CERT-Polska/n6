@@ -1,4 +1,4 @@
-# Copyright (c) 2019-2024 NASK. All rights reserved.
+# Copyright (c) 2019-2026 NASK. All rights reserved.
 
 """
 `shadowserver.*` parsers:
@@ -11,6 +11,7 @@
 * `shadowserver.chargen`
 * `shadowserver.cisco-smart-install`
 * `shadowserver.coap`
+* `shadowserver.compromised-iot`
 * `shadowserver.compromised-website`
 * `shadowserver.cwmp`
 * `shadowserver.darknet`
@@ -67,7 +68,6 @@
 import csv
 import datetime
 import re
-from collections.abc import MutableMapping
 
 from n6datasources.parsers.base import (
     BaseParser,
@@ -81,46 +81,27 @@ from n6lib.log_helpers import get_logger
 LOGGER = get_logger(__name__)
 
 
-class _ShadowserverAddressFieldsMixin(object):
-
-    @staticmethod
-    def _handle_address_field(parsed, address_mapping, row):
-        if isinstance(address_mapping, int) or isinstance(address_mapping, str):
-            ip = row[address_mapping]
-            if ip:
-                parsed['address'] = {'ip': ip}
-        elif isinstance(address_mapping, MutableMapping):
-            parsed['address'] = {address_field: row[key] for
-                                 address_field, key in address_mapping.items()}
-        else:
-            raise ValueError("Invalid type of mapping for the `address` field.")
-
-
-class _BaseShadowserverParser(_ShadowserverAddressFieldsMixin, BaseParser):
+class _BaseShadowserverParser(BaseParser):
 
     """
     Base class for most of the Shadowserver parsers.
 
-    `parse()` method uses dictionary `n6_field_to_data_key_mapping`
-    to translate field names contained in data from collector
-    to n6 field names.
+    The `parse()` method uses the `n6_field_to_data_key_mapping` dict
+    (`{<n6 key>: <data key>, ...}`) to translate field names contained
+    in the data from the collector to corresponding *n6* event field
+    names. The dict needs to be defined in each inheriting parser class.
 
-    `n6_field_to_data_key_mapping` - a dictionary of field names
-    {n6_key: data_key} used by `parse()` must be implemented
-    in each inheriting parser.
-    If 'time' is to be mapped to `data['properties.timestamp']`,
-    do not include 'time' key in `n6_field_to_data_key_mapping`.
+    The 'address' key in `n6_field_to_data_key_mapping` is treated
+    specially. Every value of the respective field in the data from the
+    collector will be, in the resultant event, assigned to the 'ip' key
+    in the dict set as the 'address' event's field, rather than being
+    assigned to that field directly.
+
+    If 'time' is to be mapped to `data['properties.timestamp']`, do not
+    include the 'time' key in `n6_field_to_data_key_mapping` (it will be
+    implied automatically).
 
     ***
-
-    *Important*: an "address" field is a special field, containing
-    other linked fields: "ip", "asn" and "cc", where the "ip"
-    field is mandatory. If an "address" field maps to a single
-    label - it is assigned as parsed['address'] = {'ip': value}.
-    Otherwise, it should be mapped to a dict, containing mapping
-    to all keys, that should be assigned to "address" field, e.g.:
-    'address': {'ip': value1, 'asn': value2, 'cc': value3}
-
 
     *Important*: Handling of `amplifier` category events **and**
     CVE-related data in the **tag** field.
@@ -199,12 +180,11 @@ class _BaseShadowserverParser(_ShadowserverAddressFieldsMixin, BaseParser):
     def _populate_parsed(self, row, data, parsed):
         parsed.update(self.additional_standard_items)
         for n6_field, data_field in self.n6_field_to_data_key_mapping.items():
-            if n6_field == 'address':
-                self._handle_address_field(parsed, data_field, row)
-            else:
-                value = row.get(data_field)
-                if value:
-                    parsed[n6_field] = value
+            if value := row.get(data_field):
+                parsed[n6_field] = (
+                    {'ip': value} if n6_field == 'address'
+                    else value
+                )
         if 'time' not in self.n6_field_to_data_key_mapping:
             parsed['time'] = data.get('properties.timestamp')
 
@@ -417,7 +397,7 @@ class ShadowserverSmb201412Parser(_BaseShadowserverParser):
 
     n6_field_to_data_key_mapping = {
         'time': 'timestamp',
-        'address': {'ip': 'ip'},
+        'address': 'ip',
         'dport': 'port',
     }
 
@@ -924,7 +904,7 @@ class ShadowserverVnc201412Parser(_BaseShadowserverParser):
 
     n6_field_to_data_key_mapping = {
         'time': 'timestamp',
-        'address': {'ip': 'ip'},
+        'address': 'ip',
         'dport': 'port',
         'product': 'product',
     }
@@ -1457,8 +1437,10 @@ class ShadowserverMsmq202308Parser(_BaseShadowserverParser):
         'dport': 'port',
         'proto': 'protocol',
     }
-    
+
+
 class ShadowserverBgp202312Parser(_BaseShadowserverParser):
+
     default_binding_key = 'shadowserver.bgp.202312'
     constant_items = {
         'restriction': 'need-to-know',
@@ -1473,6 +1455,79 @@ class ShadowserverBgp202312Parser(_BaseShadowserverParser):
         'dport': 'port',
         'proto': 'protocol',
     }
+
+
+class ShadowserverIab202606Parser(_BaseShadowserverParser):
+
+    default_binding_key = 'shadowserver.iab.202606'
+    constant_items = {
+        'restriction': 'need-to-know',
+        'confidence': 'medium',
+        'category': 'bots',
+    }
+
+    n6_field_to_data_key_mapping = {
+        'time': 'timestamp',
+        'address': 'src_ip',
+        'dip': 'dst_ip',
+        'dport': 'dst_port',
+        'proto': 'protocol',
+        'name': 'infection',
+        'additional_data': 'detail',
+        'device_id': 'machine_name',
+    }
+
+class ShadowserverCompromisedIot202612Parser(BaseParser):
+
+    default_binding_key = 'shadowserver.compromised-iot.202612'
+    constant_items = {
+        'restriction': 'need-to-know',
+        'confidence': 'medium',
+        'category': 'bots',
+    }
+
+    delimiter = ','
+    quotechar = '"'
+
+    def parse(self, data):
+        rows = csv.DictReader(
+            data['csv_raw_rows'],
+            delimiter=self.delimiter,
+            quotechar=self.quotechar,
+        )
+        for row in rows:
+            with self.new_record_dict(data) as parsed:
+                parsed['time'] = row['timestamp']
+                parsed['address'] = {'ip': row['ip']}
+                parsed['dport'] = row['port']
+                parsed['proto'] = row['protocol']
+                if row['source_type'] == "honeypot":
+                    parsed['origin'] = "honeypot"
+                if device_vendor := row['device_vendor']:
+                    parsed['device_vendor'] = device_vendor
+                if device_type := row['device_type']:
+                    parsed['device_type'] = device_type
+                if device_model := row['device_model']:
+                    parsed['device_model'] = device_model
+                if device_version := row['device_version']:
+                    parsed['device_version'] = device_version
+                parsed['name'] = self._prepare_name(row)
+                yield parsed
+
+    def _prepare_name(self, row: dict) -> str:
+        name_combined = (
+            row.get('device_vendor'),
+            row.get('device_type'),
+            row.get('device_model'),
+            row.get('device_version'),
+        )
+        name = ','.join(filter(None, name_combined))
+        tag = row.get('tag')
+        if tag == "honeypot-http-scan":
+            name = f'compromised,{name or ""}'
+        else:
+            name = f'compromised,{tag},{name or ""}'
+        return name.strip(',')
 
 
 add_parser_entry_point_functions(__name__)

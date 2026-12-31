@@ -1,8 +1,10 @@
-# Copyright (c) 2013-2025 NASK. All rights reserved.
+# Copyright (c) 2013-2026 NASK. All rights reserved.
 
 import contextlib
 import copy
 import datetime
+import hashlib
+import hmac
 import uuid
 from functools import partial
 from typing import Optional
@@ -12,6 +14,7 @@ from authlib.oauth2.client import OAuth2Error
 from pyramid.httpexceptions import (
     HTTPBadRequest,
     HTTPConflict,
+    HTTPException,
     HTTPForbidden,
     HTTPNotFound,
     HTTPServiceUnavailable,
@@ -27,6 +30,7 @@ from pyramid.security import (
 )
 from pyramid.tweens import EXCVIEW
 from requests.exceptions import RequestException
+from webob.cookies import CookieProfile
 
 from n6sdk.pyramid_commons import exc_to_http_exc
 from n6lib.auth_api import (
@@ -574,6 +578,13 @@ class _AbstractPortalAuthRelatedView(WithDataSpecsAlsoForRequestParamsViewMixin,
 
         [portal_frontend_properties]
         base_url :: web_url
+
+        [login_transaction]
+        cookie_name = login_txn :: str
+        cookie_salt = n6portal|login-transaction-cookie|v1 :: str
+        cookie_path = / :: str
+        cookie_secure = true :: bool
+        cookie_samesite_strict = false :: bool
     '''
 
     @classmethod
@@ -684,6 +695,51 @@ class _AbstractPortalAuthRelatedView(WithDataSpecsAlsoForRequestParamsViewMixin,
             raise HTTPForbidden
 
     #
+    # Helper methods related to binding a login web token to the user's browser
+
+
+    def set_login_transaction_cookie(self, response, token_id: str, token_type: str):
+        cookie_settings = self.config_full['login_transaction']
+        samesite = 'Strict' if cookie_settings['cookie_samesite_strict'] else 'Lax'
+        response.set_cookie(cookie_settings['cookie_name'],
+                            value=self._generate_login_transaction_cookie_value(
+                                token_id, token_type),
+                            max_age=self.get_token_max_age(token_type),
+                            path=cookie_settings['cookie_path'],
+                            secure=cookie_settings['cookie_secure'],
+                            httponly=True,
+                            samesite=samesite)
+        return response
+
+    def delete_login_transaction_cookie(self, response):
+        cookie_settings = self.config_full['login_transaction']
+        response.delete_cookie(cookie_settings['cookie_name'],
+                               path=cookie_settings['cookie_path'])
+        return response
+
+    def verify_web_token_bound_to_browser(self,
+                                          token_id: str,
+                                          token_type: str) -> None:
+        cookie_settings = self.config_full['login_transaction']
+        cookie_value = self.request.cookies.get(cookie_settings['cookie_name'])
+        if not cookie_value or not hmac.compare_digest(
+                cookie_value,
+                self._generate_login_transaction_cookie_value(token_id, token_type)):
+            LOGGER.warning('A %a web token was rejected: the request does not '
+                           'confirm that the token is being redeemed in the '
+                           'browser in which the login transaction has been '
+                           'started (possible cross-site attempt)', token_type)
+            raise HTTPForbidden
+
+    def _generate_login_transaction_cookie_value(self,
+                                                 token_id: str,
+                                                 token_type: str) -> str:
+        server_secret = self.get_token_server_secret(token_type)
+        cookie_salt = self.config_full['login_transaction']['cookie_salt']
+        value_base = '|'.join((cookie_salt, token_type, token_id)).encode('utf-8')
+        return hmac.new(server_secret.encode('utf-8'), value_base, hashlib.sha256).hexdigest()
+
+    #
     # Helper method related to authentication headers
 
     def make_logged_in_response_headerlist(self,
@@ -749,8 +805,9 @@ class _AbstractPortalMFARelatedView(_AbstractPortalAuthRelatedView):
     def create_provisional_mfa_config(self, login: str) -> tuple[MFAConfigData, WebTokenData]:
         token_data = self.create_token(WEB_TOKEN_TYPE_FOR_MFA_CONFIG, login)
         mfa_key_base = self.generate_new_mfa_key_base()
-        self.auth_manage_api.create_provisional_mfa_config(mfa_key_base,
-                                                           token_data['token_id'])
+        self.auth_manage_api.create_provisional_mfa_config(
+            mfa_key_base,
+            token_data[WEB_TOKEN_DATA_KEY_OF_TOKEN_ID])
         mfa_config_data = dict(
             mfa_key_base=mfa_key_base,
             login=login,
@@ -866,13 +923,17 @@ class N6LoginView(_AbstractPortalMFARelatedView):
                     # config found -> let's make it possible to proceed
                     # to log-in step #2.
                     token_data_for_login = self.create_token(WEB_TOKEN_TYPE_FOR_LOGIN, login)
-                    return self.cleaned_json_response(
+                    response = self.cleaned_json_response(
                         {
                             'token': token_data_for_login,
                         },
                         data_spec=self.data_specs['success_response'],
                         headerlist=logged_out_response_headerlist,
                         status_code=200)
+                    return self.set_login_transaction_cookie(
+                        response,
+                        token_data_for_login[WEB_TOKEN_DATA_KEY_OF_TOKEN_ID],
+                        WEB_TOKEN_TYPE_FOR_LOGIN)
                 else:
                     # Credentials OK and user not blocked, but no actual
                     # MFA config found -> let's create a provisional one...
@@ -887,7 +948,7 @@ class N6LoginView(_AbstractPortalMFARelatedView):
                     else:
                         # ...and then, let's make it possible to
                         # proceed to forced MFA config setup step.
-                        return self.cleaned_json_response(
+                        response = self.cleaned_json_response(
                             {
                                 'token': token_data_for_mfa_config,
                                 'mfa_config': provisional_mfa_config_data,
@@ -895,6 +956,10 @@ class N6LoginView(_AbstractPortalMFARelatedView):
                             data_spec=self.data_specs['forced_new_mfa_config_response'],
                             headerlist=logged_out_response_headerlist,
                             status_code=403)
+                        return self.set_login_transaction_cookie(
+                            response,
+                            token_data_for_mfa_config[WEB_TOKEN_DATA_KEY_OF_TOKEN_ID],
+                            WEB_TOKEN_TYPE_FOR_MFA_CONFIG)
             else:
                 # Credentials *not* OK, or user blocked.
                 password_characterization = ('non-empty' if password else 'empty')
@@ -905,13 +970,19 @@ class N6LoginView(_AbstractPortalMFARelatedView):
         # -> Let's make it possible to proceed to log-in step #2, *but*
         # with a guarantee that it will fail, as the returned token is
         # a pseudo-token (i.e., a *secretly invalid* token).
-        return self.cleaned_json_response(
+        token_data = self.generate_new_pseudo_token_data()
+        response = self.cleaned_json_response(
             {
-                'token': self.generate_new_pseudo_token_data(),
+                'token': token_data,
             },
             data_spec=self.data_specs['hidden_failure_response'],
             headerlist=logged_out_response_headerlist,
             status_code=200)
+
+        return self.set_login_transaction_cookie(
+            response,
+            token_data[WEB_TOKEN_DATA_KEY_OF_TOKEN_ID],
+            WEB_TOKEN_TYPE_FOR_LOGIN)
 
 
 class N6LoginMFAView(_AbstractPortalMFARelatedView):
@@ -930,9 +1001,18 @@ class N6LoginMFAView(_AbstractPortalMFARelatedView):
     def exc_on_param_value_cleaning_error(self, cleaning_error, invalid_params_set):
         return HTTPForbidden
 
+    def __call__(self):
+        try:
+            return super().__call__()
+        except HTTPException as exc:
+            self.delete_login_transaction_cookie(exc)
+            raise
+
     def make_response(self):
         token_id = self.params['token'][WEB_TOKEN_DATA_KEY_OF_TOKEN_ID]
         mfa_code = self.params['mfa_code']
+
+        self.verify_web_token_bound_to_browser(token_id, WEB_TOKEN_TYPE_FOR_LOGIN)
 
         with self.ensure_deleting_token_on_exception(token_id):
             with self.auth_manage_api:
@@ -942,7 +1022,8 @@ class N6LoginMFAView(_AbstractPortalMFARelatedView):
                     login=auth_data['user_id'])
 
         logged_in_response_headerlist = self.make_logged_in_response_headerlist(**auth_data)
-        return self.json_response({}, headerlist=logged_in_response_headerlist)
+        response = self.json_response({}, headerlist=logged_in_response_headerlist)
+        return self.delete_login_transaction_cookie(response)
 
     def _authenticate(self, token_id, mfa_code):
         login = self.get_login_of_legit_token_owner(token_id, WEB_TOKEN_TYPE_FOR_LOGIN)
@@ -968,9 +1049,20 @@ class N6LoginMFAConfigConfirmView(_AbstractPortalMFARelatedView):
         frozenset({'token'}): HTTPForbidden,
     }
 
+    def __call__(self):
+        try:
+            return super().__call__()
+        except HTTPConflict:
+            raise
+        except HTTPException as exc:
+            self.delete_login_transaction_cookie(exc)
+            raise
+
     def make_response(self):
         token_id = self.params['token'][WEB_TOKEN_DATA_KEY_OF_TOKEN_ID]
         mfa_code = self.params['mfa_code']
+
+        self.verify_web_token_bound_to_browser(token_id, WEB_TOKEN_TYPE_FOR_MFA_CONFIG)
 
         with self.ensure_deleting_token_on_exception(token_id, but_not_for=HTTPConflict):
             with self.auth_manage_api:
@@ -987,7 +1079,8 @@ class N6LoginMFAConfigConfirmView(_AbstractPortalMFARelatedView):
             self.send_mail_notice_to_user(login, self.NOTICE_KEY)
 
         logged_in_response_headerlist = self.make_logged_in_response_headerlist(**auth_data)
-        return self.json_response({}, headerlist=logged_in_response_headerlist)
+        response = self.json_response({}, headerlist=logged_in_response_headerlist)
+        return self.delete_login_transaction_cookie(response)
 
 
 class N6OIDCCallbackView(_AbstractPortalMFARelatedView):
@@ -1990,21 +2083,48 @@ class AuthTktUserAuthenticationPolicy(BaseUserAuthenticationPolicy):
     until the user logs out or the cookie expires.
     """
 
+    _AUTH_TKT_COOKIE_NAME = 'auth_tkt'
+
     def __init__(self, settings):
         sess_cookie_sign_secret = (
             settings['session_cookie_sign_secret']
             if settings.get('session_cookie_sign_secret', '').strip()
             else make_hex_id())
         sess_cookie_secure = str_to_bool(settings.get('session_cookie_secure', 'true'))
-        sess_timeout = settings.get('session_timeout', None)
-        reissue_time = settings.get('session_reissue_time', None)
-        sess_timeout = int(sess_timeout) if sess_timeout is not None else sess_timeout
-        reissue_time = int(reissue_time) if reissue_time is not None else reissue_time
-        self._auth_tkt_policy = AuthTktAuthenticationPolicy(secret=sess_cookie_sign_secret,
-                                                            hashalg='sha384',
-                                                            secure=sess_cookie_secure,
-                                                            timeout=sess_timeout,
-                                                            reissue_time=reissue_time)
+        sess_cookie_samesite_strict = str_to_bool(
+            settings.get('session_cookie_samesite_strict', 'false'))
+        sess_cookie_path = settings.get('session_cookie_path', '/')
+        sess_timeout = int(settings.get('session_timeout', '7200')) or None
+        self._monkey_patch_to_enforce_no_domain_cookie_attribute(
+            for_cookie_name=self._AUTH_TKT_COOKIE_NAME,
+        )
+        self._auth_tkt_policy = AuthTktAuthenticationPolicy(
+            secret=sess_cookie_sign_secret,
+            cookie_name=self._AUTH_TKT_COOKIE_NAME,
+            hashalg='sha384',
+            secure=sess_cookie_secure,
+            timeout=sess_timeout,
+            reissue_time=None,
+            max_age=sess_timeout,
+            http_only=True,
+            samesite='Strict' if sess_cookie_samesite_strict else 'Lax',
+            wild_domain=False,
+            parent_domain=False,
+            domain=None,
+            path=sess_cookie_path)
+
+    @staticmethod
+    def _monkey_patch_to_enforce_no_domain_cookie_attribute(for_cookie_name):
+        get_headers = CookieProfile.get_headers
+        if get_headers.__module__ == __name__:
+            return  # Already patched
+
+        def patched_get_headers(self, *args, **kwargs):
+            if self.cookie_name == for_cookie_name:
+                kwargs['domains'] = None
+            return get_headers(self, *args, **kwargs)
+
+        CookieProfile.get_headers = patched_get_headers
 
     def unauthenticated_userid(self, request):
         credentials = self._auth_tkt_policy.unauthenticated_userid(request)
@@ -2012,10 +2132,10 @@ class AuthTktUserAuthenticationPolicy(BaseUserAuthenticationPolicy):
             return credentials
 
     def authenticated_userid(self, request):
-        return request.auth_data
+        return super().authenticated_userid(request)
 
     def effective_principals(self, request):
-        return self._auth_tkt_policy.effective_principals(request)
+        return super().effective_principals(request)
 
     def remember(self, *args, **kwargs):
         return self._auth_tkt_policy.remember(*args, **kwargs)

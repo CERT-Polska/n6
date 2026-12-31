@@ -1,18 +1,24 @@
-# Copyright (c) 2013-2022 NASK. All rights reserved.
+# Copyright (c) 2013-2026 NASK. All rights reserved.
+
+from __future__ import annotations
 
 import re
+import sys
 from collections.abc import (
     Iterator,
     Sequence,
     Set,
 )
 from typing import (
+    TYPE_CHECKING,
     Any,
     ClassVar,
     Final,
     Optional,
     Protocol,
 )
+if TYPE_CHECKING:
+    from typing import Self  # (available only in Python 3.11+)
 
 from n6lib.typing_helpers import T
 from n6sdk.encoding_helpers import ascii_str
@@ -23,12 +29,29 @@ from n6sdk.encoding_helpers import ascii_str
 # via this module.
 from n6sdk.encoding_helpers import AsciiMixIn   # noqa
 from n6sdk.class_helpers import (
-    singleton,      # noqa
     attr_required,  # noqa
     is_seq,         # noqa
     is_seq_or_set,  # noqa
+    singleton,      # noqa
 )
 
+
+__all__ = (
+    'CombinedDedentedStr',
+    'CombinedWithSuper',
+    'FalseIfOwnerClassNameMatchesRegex',
+    'LackOf',
+    'UnsupportedClassAttributesMixin',
+    'all_subclasses',
+    'attr_repr',
+    'attr_required',
+    'call_new_of_super',
+    'get_class_name',
+    'is_seq',
+    'is_seq_or_set',
+    'properly_negate_eq',
+    'singleton',
+)
 
 
 ORDINARY_MAGIC_METHOD_NAMES = frozenset({
@@ -104,8 +127,14 @@ ALL_MAGIC_METHOD_NAMES = (ORDINARY_MAGIC_METHOD_NAMES |
                           CLASS_AND_METACLASS_MAGIC_METHOD_NAMES)
 
 
+if sys.version_info >= (3, 11):
+    # Inheriting from `Any` is supported in Python 3.11+. (What for?
+    # See: https://docs.python.org/3/library/typing.html#typing.Any)
+    _Any = Any
+else:
+    _Any = object
 
-class CombinedWithSuper:
+class CombinedWithSuper(_Any):
 
     r"""
     A descriptor that makes it possible to *extend* class attributes
@@ -1496,6 +1525,18 @@ class CombinedWithSuper:
         self.value = value
         self.value_combiner = value_combiner
 
+    if sys.version_info >= (3, 11):
+        def __new__(cls, *args, **kwargs) -> Self:
+            # `Any.__new__()` refrains from passing *args and **kwargs
+            # to non-object superclass implementation (which is not an
+            # entirely correct behavior).
+            super_new_method = super().__new__
+            if super_new_method is Any.__new__:
+                super_new_method = super(Any, cls).__new__
+            if super_new_method is object.__new__:
+                return super_new_method(cls)
+            return super_new_method(cls, *args, **kwargs)
+
     def __repr__(self) -> str:
         qualifier = (f"{self.fixed_owner.__qualname__}.{self.name}'s"
                      if self.fixed_owner is not None and self.name is not None
@@ -1753,6 +1794,79 @@ class CombinedWithSuper:
             return combined_value
 
 
+class CombinedDedentedStr(CombinedWithSuper):
+
+    r"""
+    A string-only-*values* dedicated subclass of `CombinedWithSuper`,
+    in the case of which:
+
+    * the `value` argument to the constructor is the only accepted one,
+      and it must be a `str`;
+
+    * there is a hardcoded *value combiner* -- which will always first
+      dedent both strings being combined (by applying to them the
+      `n6lib.common_helpers.reduce_indent()` helper), and only then
+      concatenate them.
+
+    >>> class A:
+    ...     s = '''
+    ...         Tralala
+    ...     '''
+    ...
+    >>> class B(A):
+    ...     s = CombinedDedentedStr('''Hop-hop
+    ...                        Siup-siup
+    ...                          Bum-cyk-cyk
+    ...     ''')
+    ...
+    >>> B.s == '''
+    ... Tralala
+    ... Hop-hop
+    ... Siup-siup
+    ...   Bum-cyk-cyk
+    ... '''
+    True
+
+    If any non-`str` *value* is provided, the `CombinedDedentedStr`
+    constructor raises an error:
+
+    >>> CombinedDedentedStr(b'''
+    ...     Tralala
+    ... ''')
+    Traceback (most recent call last):
+      ...
+    TypeError: b'\n    Tralala\n' is not a str
+
+    The class also implements `__str__()` which returns the *value*
+    dedented (by applying `n6lib.common_helpers.reduce_indent()`):
+
+    >>> s = CombinedDedentedStr('''
+    ...     Tralala
+    ... ''')
+    >>> s.value == '''
+    ...     Tralala
+    ... '''
+    True
+    >>> str(s) == '''
+    ... Tralala
+    ... '''
+    True
+    """
+
+    def __init__(self, value: str):
+        if not isinstance(value, str):
+            raise TypeError(f'{value!a} is not a {str.__qualname__}')
+        super().__init__(value, value_combiner=self.__value_combiner)
+
+    @staticmethod
+    def __value_combiner(s1: str, s2: str) -> str:
+        from n6lib.common_helpers import reduce_indent  # (avoiding circular import)
+        return reduce_indent(s1) + reduce_indent(s2)
+
+    def __str__(self) -> str:
+        from n6lib.common_helpers import reduce_indent  # (avoiding circular import)
+        return reduce_indent(self.value)
+
 
 class FalseIfOwnerClassNameMatchesRegex:
 
@@ -1798,7 +1912,6 @@ class FalseIfOwnerClassNameMatchesRegex:
             owner = type(owner_inst)
         assert hasattr(owner, '__name__')
         return not self.__regex.search(owner.__name__)
-
 
 
 class UnsupportedClassAttributesMixin:
@@ -1897,7 +2010,6 @@ class UnsupportedClassAttributesMixin:
                 yield attr_name
 
 
-
 class __LackOfImpl:
 
     """
@@ -1959,7 +2071,6 @@ class __LackOfImpl:
         return '<lack of>'
 
 LackOf = __LackOfImpl()
-
 
 
 def all_subclasses(cls):
@@ -2100,7 +2211,7 @@ def call_new_of_super(super_obj, cls, /, *args, **kwargs):
       given `**kwargs` (if any) as keyword arguments -- if `__new__` is
       anything but `object.__new__`.
 
-    Thaks to the latter, your class becomes more open to cooperative
+    Thanks to the latter, your class becomes more open to cooperative
     inheritance (see the examples below).
 
     ***
@@ -2339,7 +2450,7 @@ def call_new_of_super(super_obj, cls, /, *args, **kwargs):
     super_new_method = super_obj.__new__
     if super_new_method is object.__new__:
         return super_new_method(cls)
-    return super_new_method(cls, *args, **kwargs)  # noqa
+    return super_new_method(cls, *args, **kwargs)
 
 
 def properly_negate_eq(self, other):
@@ -2351,7 +2462,7 @@ def properly_negate_eq(self, other):
 
     That is the same what Python 3's `object.__ne__()` does, so -- in
     Python 3 -- when you implement equality comparisons in your class
-    you typically need to provide the `__eq__()` method and nothing
+    you typically need to provide the `__eq__()` method and *nothing*
     more. However, occasionally -- quite likely when subclasses, mixins
     and all that inheritance-related mess come into play -- it may be
     necessary to explicitly provide the behavior described above, by

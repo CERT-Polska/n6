@@ -1,4 +1,4 @@
-# Copyright (c) 2013-2022 NASK. All rights reserved.
+# Copyright (c) 2013-2026 NASK. All rights reserved.
 
 # Note, however, that some parts of the LegacyQueuedBase class are patterned
 # after some examples from the docs of a 3rd-party library: `pika`; and
@@ -113,6 +113,13 @@ class LegacyQueuedBase(object):
     # (see: the __new__() special method below)
     input_queue: Optional[dict] = None
     output_queue: Optional[Union[dict, list[dict]]] = None
+
+    # whether it shall be allowed to set up the input *before* setting
+    # up the output (so that it is possible that `start_publishing()`
+    # will be called *after* some calls to `input_callback()`); note
+    # that, generally, `False` is better, but `True` is the default for
+    # backward compatibility reasons
+    allow_input_setup_before_output_setup: bool = True
 
     # used to set the value of the `exclusive` flag argument
     # passed to `pika` input channel's `basic_consume(...)`
@@ -623,10 +630,13 @@ class LegacyQueuedBase(object):
         self.close_channels()
 
     def trigger_inner_stop_trying_gracefully_shutting_input_then_output(self, immediately=False):
-        if not self._graceful_shutdown_phase and not self._closing:
+        if not self.is_shutting_down():
             self._graceful_shutdown_phase = 1
             if immediately:
                 self._handle_graceful_shutdown_phase_if_any()
+
+    def is_shutting_down(self):
+        return self._graceful_shutdown_phase or self._closing
 
     def _handle_graceful_shutdown_phase_if_any(self):
         if self._graceful_shutdown_phase != 1:
@@ -788,9 +798,14 @@ class LegacyQueuedBase(object):
         on_channel_open callback will be invoked by pika.
         """
         LOGGER.info('Creating new channels')
-        if self.input_queue is not None:
-            self._connection.channel(on_open_callback=self.on_input_channel_open)
-        if self.output_queue is not None:
+        if self.output_queue is None:
+            if self.input_queue is not None:
+                self._connection.channel(on_open_callback=self.on_input_channel_open)
+        else:
+            if self.input_queue is not None and (
+                self.allow_input_setup_before_output_setup
+            ):
+                self._connection.channel(on_open_callback=self.on_input_channel_open)
             self._connection.channel(on_open_callback=self.on_output_channel_open)
 
     def close_channels(self):
@@ -1055,6 +1070,7 @@ class LegacyQueuedBase(object):
     def complete_input_setup(self):
         if self._is_output_ready_or_none():
             self._amqp_setup_timeout_callback_manager.deactivate()
+            self._amqp_setup_complete()
 
     def stop_consuming(self):
         """
@@ -1174,7 +1190,7 @@ class LegacyQueuedBase(object):
             # Note: catching Exception is OK here.  We *do* want to
             # catch any exception, except SystemExit, KeyboardInterrupt etc.
             event_info_msg = self._get_error_event_info_msg(exc, properties)
-            LOGGER.error('Exception occured while processing message #%a%s '
+            LOGGER.error('Exception occurred while processing message #%a%s '
                          '[%s: %a]. The message will be nack-ed...',
                          delivery_tag,
                          (' ({0})'.format(event_info_msg) if event_info_msg
@@ -1189,21 +1205,35 @@ class LegacyQueuedBase(object):
             self.nacknowledge_message(delivery_tag, '{0!a} in {1!a}'.format(type(exc), self))
         except BaseException as exc:
             # we do want to nack and requeue event on SystemExit, KeyboardInterrupt etc.
-            LOGGER.info('%a occured while processing message #%a. '
-                        'The message will be requeued...',
-                        exc,
-                        delivery_tag)
-            if self._channel_in is not None and self._channel_in.is_open:
-                self.nacknowledge_message(delivery_tag, f'{exc!a} in {self!a}',
-                                          requeue=True)
-            else:
-                LOGGER.error('Cannot requeue message #%a, because '
-                             'input channel (%a) is not open!',
-                             delivery_tag,
-                             self._channel_in)
+            try:
+                LOGGER.info('%a occurred while processing message #%a. '
+                            'The message will be requeued...',
+                            exc,
+                            delivery_tag)
+                if self._channel_in is not None and self._channel_in.is_open:
+                    try:
+                        self.nacknowledge_message(delivery_tag, f'{exc!a} in {self!a}',
+                                                  requeue=True)
+                    except Exception as e:
+                        LOGGER.error('Cannot requeue message #%a, '
+                                     'because %a occurred!',
+                                     delivery_tag, e)
+                else:
+                    LOGGER.error('Cannot requeue message #%a, because '
+                                 'input channel (%a) is not open!',
+                                 delivery_tag,
+                                 self._channel_in)
+            except BaseException as e:
+                e.__cause__ = exc.__cause__
+                e.__context__ = exc.__context__
+                e.__suppress_context__ = exc.__suppress_context__
+                raise exc from e
             raise
         else:
             self.acknowledge_message(delivery_tag)
+        finally:
+            LOGGER.debug('Finished dealing with message #%a (routing key: %a).',
+                         delivery_tag, routing_key)
         self._handle_graceful_shutdown_phase_if_any()
 
     def input_callback(self,
@@ -1321,6 +1351,14 @@ class LegacyQueuedBase(object):
                 self.output_ready = True
                 self.complete_output_setup()
                 self.start_publishing()
+                if self.input_queue is not None and (
+                    not self.allow_input_setup_before_output_setup
+                ):
+                    assert not self._is_input_ready_or_none()
+                    if not self.is_shutting_down():
+                        self._connection.channel(
+                            on_open_callback=self.on_input_channel_open,
+                        )
         else:
             LOGGER.error('Cannot set up publishing because output channel is None')
             ## XXX: restart or what?
@@ -1328,6 +1366,10 @@ class LegacyQueuedBase(object):
     def complete_output_setup(self):
         if self._is_input_ready_or_none():
             self._amqp_setup_timeout_callback_manager.deactivate()
+            self._amqp_setup_complete()
+
+    def _amqp_setup_complete(self):
+        LOGGER.info('AMQP input/output setup complete.')
 
     def start_publishing(self):
         """

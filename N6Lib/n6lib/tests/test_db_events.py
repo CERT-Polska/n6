@@ -1,4 +1,4 @@
-# Copyright (c) 2013-2025 NASK. All rights reserved.
+# Copyright (c) 2015-2026 NASK. All rights reserved.
 
 import copy
 import datetime
@@ -347,6 +347,10 @@ class Test_n6NormalizedData(_SqlaModelTestMixin, unittest.TestCase):
             mapped_to='fqdn',
             result=sen.or_result),
         param(
+            key='name.sub',
+            mapped_to='name',
+            result=sen.or_result),
+        param(
             key='fqdn.illegal',
             exc_type=KeyError),
         param(
@@ -356,6 +360,7 @@ class Test_n6NormalizedData(_SqlaModelTestMixin, unittest.TestCase):
     @patch('n6lib.db_events.or_', return_value=sen.or_result)
     def test__like_query(self, or_mock, key, mapped_to=None,
                          result=None, exc_type=None, **kwargs):
+        self.mock._like_key_to_col = n6NormalizedData._like_key_to_col
         value = [
             u'val',
             u'ążź',  # (ticket #8043 - `UnicodeEncodeError: 'ascii' codec can't encode...`)

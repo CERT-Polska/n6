@@ -87,3 +87,6 @@ def do_ping(self, dbapi_connection):
     else:
         return True
 mysqldb.MySQLDialect_mysqldb.do_ping = do_ping
+
+import pika.compat
+pika.compat.long.__str__ = lambda self: str(int(self))  # Bugfix to avoid `RecursionError`...

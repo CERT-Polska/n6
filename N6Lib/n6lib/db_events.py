@@ -1,4 +1,4 @@
-# Copyright (c) 2013-2025 NASK. All rights reserved.
+# Copyright (c) 2013-2026 NASK. All rights reserved.
 #
 # For some portions of the code (marked in the comments as copied from
 # SQLAlchemy -- which is a library licensed under the MIT license):
@@ -10,7 +10,7 @@ import datetime
 import json
 import socket
 from binascii import unhexlify
-from collections.abc import Iterable
+from typing import Any
 
 import sqlalchemy.types
 from sqlalchemy import (
@@ -31,6 +31,7 @@ from sqlalchemy.dialects import mysql
 from sqlalchemy import (
     or_,
     and_,
+    not_,
     null,
     text as sqla_text,
 )
@@ -321,12 +322,21 @@ class n6NormalizedData(Base):
 
     @classmethod
     def key_query(cls, key, value):
-        return getattr(cls, key).in_(value)
+        col = getattr(cls, key)
+        return col.in_(value)
+
+    @classmethod
+    def key_not_query(cls, key, value):
+        key = cls._with_stripped_not(key)
+        col = getattr(cls, key)
+        cond = col.notin_(value)
+        if col.nullable:
+            cond = or_(col.is_(null()), cond)
+        return cond
 
     @classmethod
     def like_query(cls, key, value):
-        mapping = {"url.sub": "url", "fqdn.sub": "fqdn", "name.sub": "name"}
-        col = getattr(cls, mapping[key])
+        col = getattr(cls, cls._like_key_to_col[key])
         return or_(*[
             # Note: Each `col.contains(val, autoescape=True)` call is
             # translated into a suitable `LIKE` SQL condition, with `%`
@@ -335,6 +345,21 @@ class n6NormalizedData(Base):
             # of *wildcard* markers).
             col.contains(val, autoescape=True)
             for val in value])
+
+    @classmethod
+    def like_not_query(cls, key, value):
+        key = cls._with_stripped_not(key)
+        col = getattr(cls, cls._like_key_to_col[key])
+        cond = not_(cls.like_query(key, value))
+        if col.nullable:
+            cond = or_(col.is_(null()), cond)
+        return cond
+
+    _like_key_to_col = {
+        "url.sub": "url",
+        "fqdn.sub": "fqdn",
+        "name.sub": "name",
+    }
 
     @classmethod
     def single_flag_query(cls, key, value):
@@ -359,8 +384,7 @@ class n6NormalizedData(Base):
     @classmethod
     def ip_net_query(cls, key, value):
         if key != 'ip.net':
-            # (`assert` not used because of the check in a unit test...)
-            raise AssertionError
+            raise AssertionError(f"{key=!a}")
         queries = []
         for val in value:
             min_ip, max_ip = ip_network_tuple_to_min_max_ip(
@@ -368,6 +392,11 @@ class n6NormalizedData(Base):
                 force_min_ip_greater_than_zero=True)
             queries.append(and_(cls.ip >= min_ip, cls.ip <= max_ip))
         return or_(*queries)
+
+    @classmethod
+    def ip_net_not_query(cls, key, value):
+        key = cls._with_stripped_not(key)
+        return not_(cls.ip_net_query(key, value))
 
     @classmethod
     def active_bl_query(cls, key, value):
@@ -398,6 +427,12 @@ class n6NormalizedData(Base):
             return cls.modified < value
         else:
             raise AssertionError
+
+    @staticmethod
+    def _with_stripped_not(key) -> Any:
+        if not key.endswith('.not'):
+            raise AssertionError(f"{key=!a}")
+        return key.removesuffix('.not')
 
 
 # Names of columns whose `type` attribute

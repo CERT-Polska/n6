@@ -1,4 +1,4 @@
-# Copyright (c) 2018-2025 NASK. All rights reserved.
+# Copyright (c) 2018-2026 NASK. All rights reserved.
 
 import datetime
 import re
@@ -159,15 +159,15 @@ class RegistrationRequestEmailBeingCandidateLoginField(UserLoginField,
     def _validate_value(self, value):
         # XXX: this method extension is to be removed when
         #      we finally get rid of the LDAP stuff remains.
-        from n6lib.auth_db.validators import _ascii_only_ldap_safe_str_strip
+        from n6lib.auth_db.validators import _ascii_only_ldap_safe_but_plus_str_strip
         super()._validate_value(value)
-        assert value.strip() == _ascii_only_ldap_safe_str_strip(value)
+        assert value.strip() == _ascii_only_ldap_safe_but_plus_str_strip(value)
 
     def _get_additionally_forbidden_characters(self):
         # XXX: this method extension is to be removed when
         #      we finally get rid of the LDAP stuff remains.
         from n6lib.auth_db.validators import LDAP_UNSAFE_CHARACTERS
-        return (LDAP_UNSAFE_CHARACTERS |
+        return (LDAP_UNSAFE_CHARACTERS.difference('+') |
                 super()._get_additionally_forbidden_characters())
 
 

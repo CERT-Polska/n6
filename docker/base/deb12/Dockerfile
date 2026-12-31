@@ -12,9 +12,14 @@ ARG apt-proxy-nask
 
 RUN \
     apt-get update && \
+    # Next step is related to the *eMudhra CA* problem
+    # (see: https://emudhra.we-have-a-problem.com/):
+    # * let us explicitly install the `ca-certificates`
+    #   package, ensuring it is in a secure version
+    apt-get install -y ca-certificates && \
+    apt-get upgrade -y && \
     apt-get install -y \
         build-essential \
-        ca-certificates \
         gnupg \
         curl;
 
@@ -48,11 +53,16 @@ RUN \
         echo 'Acquire::http { Proxy "${apt-proxy-nask}"; };' > /etc/apt/apt.conf.d/90proxy; \
     fi; \
     apt-get update && \
+    curl -fL -o /tmp/libssl1.1.deb \
+        "https://snapshot.debian.org/archive/debian-security/20260615T025018Z/pool/updates/main/o/openssl/libssl1.1_1.1.1w-0%2Bdeb11u8_amd64.deb" && \
+    dpkg -i /tmp/libssl1.1.deb && \
+    rm -f /tmp/libssl1.1.deb
+
+RUN apt-get update && \
     apt-get install -y \
         apache2 \
         inotify-tools \
         build-essential \
-        curl \
         default-libmysqlclient-dev \
         iputils-ping \
         libapache2-mod-wsgi-py3 \
@@ -62,7 +72,6 @@ RUN \
         libfuse-dev \
         libgeoip1 \
         libsasl2-dev \
-        libssl1.1 \
         libssl-dev \
         libxml2-dev \
         libxslt1-dev \
@@ -183,14 +192,16 @@ RUN \
     # create virtualenv (n6)
     python3 -m venv env_py3k && \
     . env_py3k/bin/activate && \
-    pip install --upgrade pip && \
-    pip install --upgrade setuptools wheel && \
+    # use our `do_setup.py` just to *install* `uv` and *upgrade* `pip`
+    env_py3k/bin/python3 ~/n6/do_setup.py '' && \
     # install tools for n6 tests
-    pip install --no-cache-dir \
-        unittest_expander==0.4.4 \
-        pytest==7.1.2 \
-        pytest-cov==3.0.0 \
-        coverage 
+    env_py3k/bin/python3 -m uv pip install \
+        --no-cache \
+        --constraints ~/n6/requirements/requirements-ALL.txt \
+        unittest_expander \
+        pytest \
+        pytest-cov \
+        coverage
 
 RUN rm -rf /home/dataman/n6
 

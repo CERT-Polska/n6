@@ -1,4 +1,4 @@
-# Copyright (c) 2019-2021 NASK. All rights reserved.
+# Copyright (c) 2019-2026 NASK. All rights reserved.
 
 import threading
 
@@ -1563,5 +1563,5 @@ def force_exit_on_any_remaining_entered_contexts(context_manager,
                 max_exit_attempts,
                 exit_exc_name,
                 ascii_str(', '.join(
-                    getattr(exc_cls, '__name__', exc_cls)
+                    exc_cls.__name__
                     for exc_cls in expected_exc_class))))

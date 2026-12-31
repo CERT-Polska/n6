@@ -18,6 +18,7 @@ dependencies = [
     "n6sdk",
 
     # external dependencies:
+    "certifi",
     "dnspython",
     "geoip2",
     "intelmq",
@@ -29,6 +30,7 @@ dependencies = [
     "pymongo",
     "python-dateutil",
     "redis",
+    "sortedcontainers",
     "sqlalchemy",
     "urllib3",
 ]
@@ -84,7 +86,7 @@ Changelog = "https://github.com/CERT-Polska/n6/blob/master/CHANGELOG.md"
 
 
 [build-system]
-requires = ["setuptools>=77.0.3"]
+requires = ["setuptools>=80.0.0"]
 build-backend = "setuptools.build_meta"
 
 [tool.setuptools.packages.find]

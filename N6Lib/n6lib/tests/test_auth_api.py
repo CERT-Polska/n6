@@ -1,4 +1,4 @@
-# Copyright (c) 2014-2024 NASK. All rights reserved.
+# Copyright (c) 2014-2026 NASK. All rights reserved.
 
 import collections
 import contextlib
@@ -461,7 +461,7 @@ class TestAuthAPI_get_user_ids_to_org_ids(_AuthAPILdapDataBasedMethodTestMixIn,
                 ('o=o42,ou=orgs,dc=n6,dc=cert,dc=pl', {}),
 
                 ('n6login=login1@foo.bar,o=o1,ou=orgs,dc=n6,dc=cert,dc=pl', {}),
-                ('n6login=login2@foo.bar,o=o2,ou=orgs,dc=n6,dc=cert,dc=pl', {}),
+                ('n6login=log\\+in\\+2@foo.bar,o=o2,ou=orgs,dc=n6,dc=cert,dc=pl', {}),
                 ('n6login=login3@foo.bar,o=o3,ou=orgs,dc=n6,dc=cert,dc=pl', {}),
                 ('n6login=login4@foo.bar,o=o4,ou=orgs,dc=n6,dc=cert,dc=pl', {}),
                 ('n6login=login5@foo.bar,o=o1,ou=orgs,dc=n6,dc=cert,dc=pl', {}),
@@ -474,7 +474,7 @@ class TestAuthAPI_get_user_ids_to_org_ids(_AuthAPILdapDataBasedMethodTestMixIn,
             ],
             {
                 'login1@foo.bar': 'o1',
-                'login2@foo.bar': 'o2',
+                'log+in+2@foo.bar': 'o2',
                 'login3@foo.bar': 'o3',
                 'login4@foo.bar': 'o4',
                 'login5@foo.bar': 'o1',
@@ -522,7 +522,7 @@ class TestAuthAPI_get_all_user_ids_including_blocked(_AuthAPILdapDataBasedMethod
                 ('o=o42,ou=orgs,dc=n6,dc=cert,dc=pl', {}),
 
                 ('n6login=login1@foo.bar,o=o1,ou=orgs,dc=n6,dc=cert,dc=pl', {}),
-                ('n6login=login2@foo.bar,o=o2,ou=orgs,dc=n6,dc=cert,dc=pl', {}),
+                ('n6login=log\\+in\\+2@foo.bar,o=o2,ou=orgs,dc=n6,dc=cert,dc=pl', {}),
                 ('n6login=login3@foo.bar,o=o3,ou=orgs,dc=n6,dc=cert,dc=pl', {}),
                 ('n6login=login4@foo.bar,o=o4,ou=orgs,dc=n6,dc=cert,dc=pl', {}),
                 ('n6login=login5@foo.bar,o=o1,ou=orgs,dc=n6,dc=cert,dc=pl', {}),
@@ -535,7 +535,7 @@ class TestAuthAPI_get_all_user_ids_including_blocked(_AuthAPILdapDataBasedMethod
             ],
             frozenset({
                 'login1@foo.bar',
-                'login2@foo.bar',
+                'log+in+2@foo.bar',
                 'login3@foo.bar',
                 'login4@foo.bar',
                 'login5@foo.bar',
@@ -1119,7 +1119,7 @@ class TestAuthAPI_get_org_ids_to_notification_configs(_AuthAPILdapDataBasedMetho
                     ('o=o1,ou=orgs,dc=n6,dc=cert,dc=pl', {
                         'n6email-notifications-enabled': ['TRUE'],
                         'n6email-notifications-times': ['12', '9:15'],
-                        'n6email-notifications-address': ['address@dn.pl', 'address@x.cn'],
+                        'n6email-notifications-address': ['ad+dress@dn.pl', 'address@x.cn'],
                         'n6stream-api-enabled': ['False'],
                     }),
                 ],
@@ -1129,7 +1129,7 @@ class TestAuthAPI_get_org_ids_to_notification_configs(_AuthAPILdapDataBasedMetho
                             datetime.time(9, 15),
                             datetime.time(12, 0),
                         ],
-                        'n6email-notifications-address': ['address@dn.pl', 'address@x.cn'],
+                        'n6email-notifications-address': ['ad+dress@dn.pl', 'address@x.cn'],
                         'name': False,
                         'n6stream-api-enabled': False,
                         'n6email-notifications-business-days-only': False,

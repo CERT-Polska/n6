@@ -1,8 +1,10 @@
-# Copyright (c) 2013-2025 NASK. All rights reserved.
+# Copyright (c) 2013-2026 NASK. All rights reserved.
 #
 # For some code in this module:
 # Copyright (c) 2001-2013 Python Software Foundation. All rights reserved.
 # (For more information -- see the docstrings below...)
+
+from __future__ import annotations
 
 import abc
 import collections
@@ -10,6 +12,7 @@ import contextlib
 import copy
 import errno
 import io
+import json
 import math
 import pickle
 import functools
@@ -27,6 +30,7 @@ import tempfile
 import threading
 import time
 import traceback
+import warnings
 import weakref
 from collections.abc import (
     Callable,
@@ -43,6 +47,7 @@ from collections.abc import (
 from importlib import import_module
 from threading import get_ident as get_current_thread_ident
 from typing import (
+    TYPE_CHECKING,
     TypeVar,
     Union,
 )
@@ -84,8 +89,16 @@ from n6lib.const import (
 )
 from n6lib.typing_helpers import (
     HashableT,
+    Jsonable,
+    KeyT,
+    ValueT,
     T,
 )
+if TYPE_CHECKING:
+    # Note: it is available only in Python 3.10+ at runtime, but
+    # with `from __future__ import annotations` it can be used in
+    # type annotations also in Python 3.9.
+    from n6lib.typing_helpers import P
 
 
 _DOMAIN_ASCII_LOWERCASE_STRICT_REGEX_SUBPATTERN = (
@@ -3178,6 +3191,96 @@ class DictWithSomeHooks(dict):
     _standard_fromkeys_enabled = False  # <- relevant in a subclass if `__init__()` is extended
 
 
+class MissingValueMakingDict(dict[KeyT, ValueT]):
+
+    """
+    A `dict` subclass whose instances, when subscribed using the `d[key]`
+    syntax, automatically create and add missing values. It is somewhat
+    similar to `collections.defaultdict`, but instances of this class
+    employ a factory which takes one argument: a missing key.
+
+    Moreover, here the crucial part of the `__missing__()` implementation
+    is protected with a `threading.RLock`, so a `MissingValueMakingDict`
+    instance can be used as a simple *thread-safe* cache (provided that
+    no other mutating methods of the instance are concurrently invoked).
+
+    >>> def _my_factory(key):
+    ...     print(f"Making value for {key=}...")
+    ...     return tuple(key)
+    ...
+    >>> md = MissingValueMakingDict(missing_value_maker=_my_factory)
+    >>> md   # doctest: +ELLIPSIS
+    MissingValueMakingDict({}, missing_value_maker=<...>)
+    >>> md["foo"]
+    Making value for key='foo'...
+    ('f', 'o', 'o')
+    >>> md   # doctest: +ELLIPSIS
+    MissingValueMakingDict({'foo': ('f', 'o', 'o')}, missing_value_maker=<...>)
+    >>> md[b""]
+    Making value for key=b''...
+    ()
+    >>> md   # doctest: +ELLIPSIS
+    MissingValueMakingDict({'foo': ('f', 'o', 'o'), b'': ()}, missing_value_maker=<...>)
+
+    Obviously, repeated lookups (i.e., regarding already existing keys)
+    do not invoke the factory again (the content remains *unmodified*):
+
+    >>> md[b""]
+    ()
+    >>> md["foo"]
+    ('f', 'o', 'o')
+    >>> md   # doctest: +ELLIPSIS
+    MissingValueMakingDict({'foo': ('f', 'o', 'o'), b'': ()}, missing_value_maker=<...>)
+
+    Naturally, if the factory raises an exception, the exception is
+    propagated, and the `MissingValueMakingDict` instance's content
+    remains *unmodified*:
+
+    >>> md2 = MissingValueMakingDict({"foo": "bar"}, missing_value_maker=lambda n: 12 / n)
+    >>> md2   # doctest: +ELLIPSIS
+    MissingValueMakingDict({'foo': 'bar'}, missing_value_maker=<...>)
+    >>> md2[3]
+    4.0
+    >>> md2   # doctest: +ELLIPSIS
+    MissingValueMakingDict({'foo': 'bar', 3: 4.0}, missing_value_maker=<...>)
+    >>> md2[0]   # doctest: +IGNORE_EXCEPTION_DETAIL
+    Traceback (most recent call last):
+      ...
+    ZeroDivisionError: ...
+    >>> md2   # doctest: +ELLIPSIS
+    MissingValueMakingDict({'foo': 'bar', 3: 4.0}, missing_value_maker=<...>)
+    """
+
+    def __init__(
+        self,
+        mapping_or_iterable: Mapping[KeyT, ValueT] | Iterable[tuple[KeyT, ValueT]] = (),
+        *,
+        missing_value_maker: Callable[[KeyT], ValueT],
+    ):
+        super().__init__(mapping_or_iterable)
+        self._missing_value_maker: Callable[[KeyT], ValueT] = missing_value_maker
+        self._rlock = threading.RLock()
+
+    def __repr__(self) -> str:
+        content_repr = super().__repr__()
+        return (
+            f"{type(self).__qualname__}"
+            f"("
+            f"{content_repr}, "
+            f"missing_value_maker={self._missing_value_maker!r}"
+            f")"
+        )
+
+    def __missing__(self, key: KeyT) -> ValueT:
+        with self._rlock:
+            if key in self:
+                # Avoiding *race conditions* (in rare cases).
+                value = self[key]
+            else:
+                self[key] = value = self._missing_value_maker(key)
+        return value
+
+
 ## TODO: doc + maybe more tests (now only the CIDict subclass is doc-tested...)
 class NormalizedDict(MutableMapping):
 
@@ -4897,6 +5000,156 @@ def picklable(func_or_class):
     return func_or_class
 
 
+def parse_json_lines(
+    s: str | bytes | bytearray,
+    *json_loads_args,
+    **json_loads_kwargs,
+) -> list[Jsonable]:
+    r"""
+    Like `json.loads()`, but expecting data in the *JSON Lines* format
+    (see: https://jsonlines.org/).
+
+    Args/kwargs:
+        `s` (obligatory):
+            The input value (to be parsed).
+        Any other arguments (optional):
+            To be passed to the underlying calls to `json.loads()`.
+
+    Returns:
+        A list of deserialized values (of JSON-serializable types).
+
+    Raises:
+        `TypeError`:
+            If the input value is not a `str`/`bytes`/`bytearray` object.
+        `JSONDecodeError`/`UnicodeDecodeError` (`ValueError` subclasses):
+            From the underlying calls to `json.loads()`.
+
+    ***
+
+    >>> parse_json_lines('false\n{"a": "b"}')    # Each line is JSON-serialized value.
+    [False, {'a': 'b'}]
+    >>> parse_json_lines(b'false\n{"a": "b"}')    # Line terminator is just `\n`.
+    [False, {'a': 'b'}]
+    >>> parse_json_lines('false\n{"a": "b"}\n')    # Last line *may* end with `\n`.
+    [False, {'a': 'b'}]
+    >>> parse_json_lines(bytearray(b'false\n{"a": "b"}\n'))
+    [False, {'a': 'b'}]
+    >>> parse_json_lines('["a"]\n"b"\n42.1234')
+    [['a'], 'b', 42.1234]
+    >>> parse_json_lines('42')
+    [42]
+    >>> parse_json_lines(b'42\n')
+    [42]
+    >>> parse_json_lines(bytearray(b'"abc"'))
+    ['abc']
+    >>> parse_json_lines('"\u0105*\\u0105"')
+    ['\u0105*\u0105']
+    >>> parse_json_lines(b'"\xc4\x85*\\u0105"')
+    ['\u0105*\u0105']
+    >>> parse_json_lines(bytearray(b'"\xc4\x85"\n"\\u0000*\\ufffd*\\udbff\\udfff"'))
+    ['\u0105', '\x00*\ufffd*\U0010ffff']
+    >>> parse_json_lines('')    # Empty input value is OK. It just means: *no lines*...
+    []
+    >>> parse_json_lines(b'')    # ...but, if any line exists, it must be valid JSON...
+    []
+    >>> parse_json_lines('\n')                      # doctest: +IGNORE_EXCEPTION_DETAIL
+    Traceback (most recent call last):
+      ...
+    JSONDecodeError: ...
+
+    >>> parse_json_lines(b'\n')                     # doctest: +IGNORE_EXCEPTION_DETAIL
+    Traceback (most recent call last):
+      ...
+    JSONDecodeError: ...
+
+    >>> parse_json_lines(' ')                       # doctest: +IGNORE_EXCEPTION_DETAIL
+    Traceback (most recent call last):
+      ...
+    JSONDecodeError: ...
+
+    >>> parse_json_lines(b'\n\n')                   # doctest: +IGNORE_EXCEPTION_DETAIL
+    Traceback (most recent call last):
+      ...
+    JSONDecodeError: ...
+
+    >>> parse_json_lines('false\n\n{"a": "b"}')     # doctest: +IGNORE_EXCEPTION_DETAIL
+    Traceback (most recent call last):
+      ...
+    JSONDecodeError: ...
+
+    >>> parse_json_lines(b'\nfalse\n{"a": "b"}')    # doctest: +IGNORE_EXCEPTION_DETAIL
+    Traceback (most recent call last):
+      ...
+    JSONDecodeError: ...
+
+    >>> parse_json_lines('["a",\n"b",\n42.1234]')   # doctest: +IGNORE_EXCEPTION_DETAIL
+    Traceback (most recent call last):
+      ...
+    JSONDecodeError: ...
+
+    >>> parse_json_lines(b'42\n\n')                 # doctest: +IGNORE_EXCEPTION_DETAIL
+    Traceback (most recent call last):
+      ...
+    JSONDecodeError: ...
+
+    >>> parse_json_lines('42\n ')                   # doctest: +IGNORE_EXCEPTION_DETAIL
+    Traceback (most recent call last):
+      ...
+    JSONDecodeError: ...
+
+    >>> parse_json_lines(bytearray(b'abc'))         # doctest: +IGNORE_EXCEPTION_DETAIL
+    Traceback (most recent call last):
+      ...
+    JSONDecodeError: ...
+
+    ***
+
+    Within each line, whitespace characters are -- obviously -- treated
+    appropriately for the JSON format:
+
+    >>> parse_json_lines(' 42 ')
+    [42]
+    >>> parse_json_lines(' 42 \n')
+    [42]
+    >>> parse_json_lines('\t\r["a"]   \n \t\t\t "b" \t\r\t  \n   42.1234\n')
+    [['a'], 'b', 42.1234]
+    >>> parse_json_lines('   { "ósemka" : null,"a" : [null]} \n[1, "4\\n2"]   ')
+    [{'ósemka': None, 'a': [None]}, [1, '4\n2']]
+    >>> parse_json_lines(' \t "abc" \r\n "d e f"\n \t "  g  \\n  h  i  " \t \n')
+    ['abc', 'd e f', '  g  \n  h  i  ']
+
+    ***
+
+    The input value must be a `str`, `bytes` or `bytearray` instance.
+    Otherwise, a `TypeError` is raised:
+
+    >>> parse_json_lines(['42'])
+    Traceback (most recent call last):
+      ...
+    TypeError: ['42'] is neither a `str` nor a `bytes`/`bytearray`
+
+    ***
+
+    All extra arguments (if any given) are passed to *each* of the
+    underlying calls to `json.loads()`, e.g.:
+
+    >>> parse_json_lines('123.456\n42\n0.0', parse_float=str, parse_int=float)
+    ['123.456', 42.0, '0.0']
+    """
+    if not isinstance(s, (str, bytes, bytearray)):
+        raise TypeError(f'{s!a} is neither a `str` nor a `bytes`/`bytearray`')
+    sep = '\n' if isinstance(s, str) else b'\n'
+    lines = s.split(sep)
+    if lines and not lines[-1]:
+        # Ignoring single '\n' at last line's end (if any).
+        # Also, allowing for empty (zero-length) input.
+        del lines[-1]
+    return [
+        json.loads(line, *json_loads_args, **json_loads_kwargs)
+        for line in lines
+    ]
+
+
 def reduce_indent(s):
     r"""
     Reduce indent, retaining relative indentation, except that the first
@@ -5416,7 +5669,7 @@ def limit_str(s, char_limit, cut_indicator='[...]', middle_cut=False):
     return s
 
 
-def as_bytes(obj, encode_error_handling='surrogatepass'):
+def as_bytes(obj, encode_error_handling='surrogatepass') -> bytes:
     r"""
     Convert the given object to `bytes`.
 
@@ -5754,6 +6007,102 @@ def ipv4_to_str(ipv4, accept_no_dot=False):
     numbers = [(int_value >> rot) & 0xff
                for rot in (24, 16, 8, 0)]
     return '{0}.{1}.{2}.{3}'.format(*numbers)
+
+
+def call_in_separate_thread(
+    func: Callable[P, T],
+    /,
+    *args: P.args,
+
+    # Long name + underscores make argument name conflicts unlikely:
+    _call_completion_timeout_: float | int = 10,
+
+    **kwargs: P.kwargs,
+) -> T:
+    """
+    Call a callable in a separate thread and get the result.
+
+    Args:
+        First argument (obligatory):
+            The callable object (e.g., function) to be called.
+        Zero or more positional arguments:
+            To be passed to the call.
+
+    Kwargs:
+        `_call_completion_timeout_` (optional):
+            How long to wait for the result (in seconds).
+        Zero or more keyword arguments:
+            To be passed to the call.
+
+    Returns:
+        The result of the call.
+
+    Raises:
+        Any exception:
+            If it bubbles out of the call.
+        `RuntimeError`:
+            If `_call_completion_timeout_` elapses without returning a result.
+
+    A few examples:
+
+    >>> call_in_separate_thread((lambda x, y: x * y), 200, 3.5)
+    700.0
+
+    >>> call_in_separate_thread(threading.get_ident) == threading.get_ident()
+    False
+
+    >>> call_in_separate_thread((lambda x, y: x // y), 700, 0)  # doctest: +IGNORE_EXCEPTION_DETAIL
+    Traceback (most recent call last):
+      ...
+    ZeroDivisionError: ...
+
+    >>> call_in_separate_thread(time.sleep, 5, _call_completion_timeout_=0.1)  # doctest: +ELLIPSIS
+    Traceback (most recent call last):
+      ...
+    RuntimeError: thread=... did not complete within 0.1 second(s)
+    """
+    # *Note*: `result` could simply be a variable (and used in `target()`
+    # as *nonlocal*), but the exception (if any) needs to be transferred
+    # via a mutable "box" object (here: just a `list`) -- as this way we
+    # can easily + reliably break any traceback-related reference cycles.
+    result_box: list[T] = []
+    exc_box: list[BaseException] = []
+
+    def target(*, _result_box=result_box, _exc_box=exc_box) -> None:  # noqa
+        try:
+            result = func(*args, **kwargs)
+        except BaseException as exc:
+            _exc_box.append(exc)
+        else:
+            _result_box.append(result)
+            del result
+        finally:
+            # Let's break a traceback-related reference cycle:
+            del _exc_box
+            # Not strictly necessary, but won't hurt:
+            del _result_box
+
+    # (Using a daemon thread to prevent blocking on exit...)
+    thread = threading.Thread(target=target, daemon=True)
+    try:
+        thread.start()
+        thread.join(timeout=_call_completion_timeout_)
+        if thread.is_alive():
+            raise RuntimeError(
+                f"{thread=!a} did not complete within "
+                f"{_call_completion_timeout_} second(s)"
+            )
+
+        if exc_box:
+            raise exc_box[0]
+        else:
+            assert result_box, "internal assumption"
+            return result_box[0]
+    finally:
+        # Let's break a possible traceback-related reference cycle:
+        exc_box.clear()
+        # Not strictly necessary, but won't hurt:
+        result_box.clear()
 
 
 def import_by_dotted_name(dotted_name):
@@ -6351,45 +6700,54 @@ def int_id_to_hex(int_id, min_digit_num=0):
     return hex_id
 
 
-def get_unseen_cause_or_context_exc(
+def walk_exception_chain(
     exc: BaseException,
-    seen: MutableSet[BaseException],
     *,
     accept_suppressed_context: bool = False,
-) -> Union[BaseException, None]:
+    already_seen: MutableSet[BaseException] | None = None,
+) -> Iterator[BaseException]:
     """
-    Try to get the exception being the given exception's
-    *cause*/*context*, provided that it was not seen yet.
+    Walk the given exception and its *cause*/*context* exceptions.
 
-    More previsely, given an exception (`exc`) and a (possibly empty)
-    set of exceptions (`seen`):
+    The given exception (`exc`) is yielded first; then its `__cause__`
+    and `__context__` are walked recursively, in that order.
 
-    * if the given exception's `__cause__` is not `None` and the given
-      set does not contain it, return it, first adding it to the set;
+    Two important caveats:
 
-    * otherwise, if the given exception's `__context__` is not `None` and
-      the given set does not contain it, return it, first adding it to
-      the set -- provided that the given exception's `__suppress_context__`
-      is not true or the `accept_suppressed_context` keyword argument is
-      true;
+    * A `__context__` is followed only if the corresponding exception's
+      `__suppress_context__` is not true, or if the keyword-only argument
+      `accept_suppressed_context` is true.
 
-    * otherwise, return `None`.
-
-    Note that, typically, if the given exception's `__cause__` is *not*
-    `None`, the given exception's `__suppress_context__` is `True`.
+    * A set is used to avoid duplicates and cycles (every encountered
+      exception, including `exc`, that is already in the set, will not
+      be walked; if it is not in the set, it will be added to it, and
+      walked). You can provide your own set-like object (not necessarily
+      empty) as the keyword-only argument `already_seen`. Each exception
+      should be able to be its item; by default, this means that each
+      exception should be hashable (otherwise `TypeError` will be raised).
     """
-    seen.add(exc)
+    if already_seen is None:
+        already_seen = set()
+    elif exc in already_seen:
+        return
+    already_seen.add(exc)
+    yield exc
     cause = exc.__cause__
-    if cause is not None and cause not in seen:
-        seen.add(cause)
-        return cause
+    if cause is not None and cause not in already_seen:
+        yield from walk_exception_chain(
+            cause,
+            accept_suppressed_context=accept_suppressed_context,
+            already_seen=already_seen,
+        )
     context = (
         exc.__context__ if accept_suppressed_context or not exc.__suppress_context__
         else None)
-    if context is not None and context not in seen:
-        seen.add(context)
-        return context
-    return None
+    if context is not None and context not in already_seen:
+        yield from walk_exception_chain(
+            context,
+            accept_suppressed_context=accept_suppressed_context,
+            already_seen=already_seen,
+        )
 
 
 def make_exc_ascii_str(exc=None):
@@ -6652,6 +7010,11 @@ class AtomicallySavedFile:
     A context manager that saves a file atomically (the file will
     *either* be saved successfully *or* remain untouched).
 
+    !!! warning
+
+        The class is deprecated. Instead of it, please use the
+        `n6lib.file_helpers.AtomicWriterProvider` class.
+
     It takes the target file path and mode as arguments,
     creates a temporary file in the same directory as the target file;
     returns the opened temporary file.
@@ -6668,6 +7031,16 @@ class AtomicallySavedFile:
     """
 
     def __init__(self, dest_path, mode, **kwargs):
+        from n6lib.file_helpers import AtomicWriterProvider
+
+        _old = f'`{type(self).__module__}.{type(self).__qualname__}`'
+        _new = f'`{AtomicWriterProvider.__module__}.{AtomicWriterProvider.__qualname__}`'
+        warnings.warn(
+            f'{_old} is deprecated, use {_new} instead',
+            DeprecationWarning,
+            stacklevel=2,
+        )
+
         if 'w' not in mode:
             # Maybe TODO: we may want to support also 'x'/'a'/'r+...' (but it
             #             would require careful modification of implementation

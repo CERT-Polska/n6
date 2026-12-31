@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import datetime
+import threading
 
 import requests
 import requests.packages
@@ -162,6 +163,11 @@ class RequestPerformer:
             Note: it is not necessarily the length of each yielded data
             chunk (in particular, because of HTTP-level decoding...).
 
+        `response_callback` (`None` or callable taking int; default: `None`):
+            To be invoked with the response (being a `requests.Response`
+            object) as the sole positional argument (*before* invoking
+            the response's method `raise_for_status()`).
+
         `custom_session_attrs` (dict; default: `None`):
             Custom `requests.Session()` instance attribute values.
             (see:
@@ -196,7 +202,7 @@ class RequestPerformer:
         'respect_retry_after_header': False,
         # ad `status_forcelist` -- see: https://tools.ietf.org/html/rfc7231#section-6.6
         'status_forcelist': {500, 502, 503, 504},
-        'method_whitelist': False,
+        'allowed_methods': False,
     }
 
     # sequence of datetime.strptime() formats tried (consecutively) by
@@ -233,6 +239,7 @@ class RequestPerformer:
                  backoff_factor=0.1,
                  stream=True,
                  chunk_size=(2 ** 16),
+                 response_callback=None,
                  custom_session_attrs=None,
                  **extra_request_kwargs):
 
@@ -241,6 +248,7 @@ class RequestPerformer:
         self.session = None             # to be set in __enter__()
         self.response = None            # to be set in __enter__()
         self._actual_iterator = None    # to be set in __enter__()
+        self._response_callback = response_callback
         self._custom_session_attrs = custom_session_attrs
         self._request_kwargs = dict(extra_request_kwargs,
                                     method=method,
@@ -287,6 +295,8 @@ class RequestPerformer:
                 self._set_custom_session_attrs()
                 self._set_up_retries()
             self.response = self.session.request(**self._request_kwargs)
+            if self._response_callback is not None:
+                self._response_callback(self.response)
             self.response.raise_for_status()
             self._actual_iterator = self.response.iter_content(chunk_size=self._chunk_size)
         except BaseException as exc:
@@ -402,7 +412,7 @@ class RequestPerformer:
                                    _HTTPAdapterForRetries(max_retries=self._retry_conf))
 
 
-class MultiRequestPerformer:
+class MultiRequestPerformer(threading.local):
 
     """
     TODO: doc, tests...
@@ -415,19 +425,23 @@ class MultiRequestPerformer:
         self._default_method = method
         self._default_url = url
         self._request_performer_kwargs = request_performer_kwargs
-        self._entered = False
+        self._entered = []
         self.session = None
 
     def __enter__(self) -> Self:
-        self._verify_not_entered()
-        self._entered = True
+        # A `MultiRequestPerformer` instance can be entered multiple
+        # times (i.e., is "reentrant"), but only the outermost `with`
+        # block in the current thread is meaningful.
+        self._entered.append(None)
         return self
 
     def __exit__(self, exc_type, exc_val, exc_tb) -> None:
-        self._verify_entered()
-        if self.session is not None:
+        enter_count = len(self._entered)
+        if enter_count == 0:
+            raise RuntimeError(f'not entered ({type(self).__enter__.__qualname__}() not invoked)')
+        if enter_count == 1 and self.session is not None:
             self.session.close()
-        self._entered = False
+        self._entered.pop()
 
     def fetch(self, /, *args, **kwargs) -> bytes:
         with self.performer(*args, stream=False, **kwargs) as perf:
@@ -438,7 +452,8 @@ class MultiRequestPerformer:
                   url: str | None = None,
                   **request_performer_kwarg_overrides) -> RequestPerformer:
         self._verify_no_illegal_kwarg_overrides(request_performer_kwarg_overrides)
-        self._verify_entered()
+        if not self._entered:
+            raise RuntimeError(f'not entered ({type(self).__enter__.__qualname__}() not invoked)')
         method = self._check_against_default_method(method)
         url = self._check_against_default_url(url)
         perf_effective_kwargs = self._request_performer_kwargs | request_performer_kwarg_overrides
@@ -462,14 +477,6 @@ class MultiRequestPerformer:
             listing = ', '.join(map(ascii, sorted(illegal_kwargs)))
             raise TypeError(f'{type(self).performer.__qualname__}() got '
                             f'unexpected keyword arguments: {listing}')
-
-    def _verify_entered(self):
-        if not self._entered:
-            raise RuntimeError(f'not entered ({type(self).__enter__.__qualname__}() not invoked)')
-
-    def _verify_not_entered(self):
-        if self._entered:
-            raise RuntimeError(f'already entered ({type(self).__enter__.__qualname__}() invoked)')
 
     def _check_against_default_method(self, method: str | None) -> str:
         if method is None:

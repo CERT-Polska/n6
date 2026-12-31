@@ -1,4 +1,4 @@
-# Copyright (c) 2016-2023 NASK. All rights reserved.
+# Copyright (c) 2016-2026 NASK. All rights reserved.
 
 """
 Parser: `zoneh.rss`.
@@ -27,16 +27,6 @@ class ZonehRssParser(BaseParser):
         'category': 'deface',
     }
 
-    fqdn_regex = re.compile(r'''
-        \A
-        (\w+://)?       # optional protocol part (e.g. http://)
-        (?P<fqdn>
-        [^:/]+)         # proper FQDN part, everything except ':' and '/'
-                        # more precise parsing is done inside RecordDict.adjust_fqdn() method
-        (/.*)?          # optional slash and any following character
-        \Z
-        ''', re.VERBOSE | re.ASCII)
-
     datetime_regex = re.compile(r'''
         (?P<datetime>
         \w{3},[ ]       # abbreviated name of the day
@@ -56,35 +46,16 @@ class ZonehRssParser(BaseParser):
         raw_events = json.loads(data['raw'])
         for event in raw_events:
             with self.new_record_dict(data) as parsed:
-                url = event[0]  # 'title' part of the message
-                parsed['fqdn'] = self._get_fqdn_from_url(url)
-                # if fqdn was not valid (so it was not added to the
-                # record dict), it does not make sense to emit the event
-                if 'fqdn' not in parsed:
+                parsed['url'] = event[0]  # 'title' part of the message
+                # If `url` is definitely invalid (so it has not been added to
+                # the record dict), it does not make sense to emit the event:
+                if 'url' not in parsed:
                     continue
-                if event[2]:    # 'pubDate' part of the message
+                if event[2]:  # 'pubDate' part of the message
                     parsed['time'] = self._normalize_datetime(event[2])
                 else:
                     parsed['time'] = data['properties.timestamp']
                 yield parsed
-
-    @classmethod
-    def _get_fqdn_from_url(cls, url):
-        """
-        Use regular expressions to extract FQDN from the passed URL.
-
-        Args:
-            `url`:
-                URL from the RSS stream.
-
-        Returns:
-            Fully Qualified Domain Name extracted from the URL, as
-            a string
-        """
-        match = cls.fqdn_regex.search(url)
-        if match:
-            return match.group('fqdn')
-        return None
 
     @classmethod
     def _normalize_datetime(cls, source_datetime):

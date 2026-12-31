@@ -62,24 +62,18 @@ cd n6
 ...and execute the following command to install all *n6* components:
 
 ```bash
-./do_setup.py -u all
+./do_setup.py all
 ```
-
-!!! info
-
-    The suggested command-line option `-u` causes that, before any other
-    action, the basic package installation tools (*pip* and *uv*) will be
-    automatically upgraded to their newest versions.
 
 !!! tip
 
-    The `do_setup.py` script offers a bunch of other command-line options.
+    The `do_setup.py` script offers a bunch of command-line options.
 
     In particular, you can add the `--dev` (or `-d`) option to install *n6*
     in the *development* mode:
 
     ```
-    ./do_setup.py -u --dev all
+    ./do_setup.py --dev all
     ```
 
     ...so that, after installation of *n6* packages, every change to their

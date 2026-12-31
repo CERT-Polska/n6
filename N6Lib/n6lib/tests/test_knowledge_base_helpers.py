@@ -4,7 +4,9 @@ import contextlib
 import os
 import os.path as osp
 import shutil
+import tempfile
 import unittest
+from collections.abc import Generator
 from unittest.mock import patch
 
 import pytest
@@ -105,6 +107,13 @@ class TestGetArticleOrChapterId(unittest.TestCase):
 
 class TestReadDirWithSubdirs(unittest.TestCase):
 
+    def setUp(self):
+        td = tempfile.TemporaryDirectory(
+            prefix=f'{__name__}.{type(self).__qualname__}',
+        )
+        self.addCleanup(td.cleanup)
+        self._tmp_top_dir = td.name
+
     def test_read_dir_with_subdirs(self):
         with self._temporary_kb_filesystem() as temp_kb_path:
             structure_elements = read_dir_with_subdirs(
@@ -178,10 +187,9 @@ class TestReadDirWithSubdirs(unittest.TestCase):
             ],
         )
 
-    @staticmethod
     @contextlib.contextmanager
-    def _temporary_kb_filesystem() -> str:
-        temp_kb_path = osp.join(osp.dirname(__file__), "test_kb_structure/")
+    def _temporary_kb_filesystem(self) -> Generator[str]:
+        temp_kb_path = osp.join(self._tmp_top_dir, "test_kb_structure/")
         if not osp.isdir(temp_kb_path):
             _create_directory(temp_kb_path)
             pl_branch = osp.join(temp_kb_path, "pl/")

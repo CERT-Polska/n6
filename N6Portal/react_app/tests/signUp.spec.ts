@@ -10,7 +10,7 @@ const fieldsTestData = [
     inputID: 'signupTwo-org-input',
     validValue: 'validdomain.com',
     invalidValue: '@test',
-    validationErrorMsg: 'Please eneter valid organization domain',
+    validationErrorMsg: 'Please enter valid organization domain',
     addBtnTestId: undefined,
     tooltip_testid: 'singupTwo-tooltip-org',
     tooltip_text: dictionary.en.signup_domain_tooltip
@@ -68,7 +68,8 @@ const fieldsTestData = [
     validationErrorMsg: 'Invalid e-mail address',
     addBtnTestId: 'notification_emails-add-btn',
     tooltip_testid: 'signupTwo-tooltip-notification-email',
-    tooltip_text: dictionary.en.signup_notificationEmails_tooltip
+    tooltip_text: dictionary.en.signup_notificationEmails_tooltip,
+    entryFieldPlaceholder: 'Add e-mail address for notifications'
   },
   {
     label: 'ASN',
@@ -79,7 +80,8 @@ const fieldsTestData = [
     validationErrorMsg: 'Value must be number',
     addBtnTestId: 'asns-add-btn',
     tooltip_testid: 'signupTwo-tooltip-notification-asns',
-    tooltip_text: dictionary.en.signup_asn_tooltip
+    tooltip_text: dictionary.en.signup_asn_tooltip,
+    entryFieldPlaceholder: 'Add ASN'
   },
   {
     label: 'FQDN',
@@ -87,10 +89,11 @@ const fieldsTestData = [
     inputID: 'fqdns-entry-input',
     validValue: 'exampledomain.com',
     invalidValue: '@test',
-    validationErrorMsg: 'Please eneter valid organization domain',
+    validationErrorMsg: 'Please enter valid organization domain',
     addBtnTestId: 'fqdns-add-btn',
     tooltip_testid: 'signupTwo-tooltip-notification-fqdns',
-    tooltip_text: dictionary.en.signup_fqdn_tooltip
+    tooltip_text: dictionary.en.signup_fqdn_tooltip,
+    entryFieldPlaceholder: 'Add FQDN'
   },
   {
     label: 'IP network',
@@ -101,7 +104,8 @@ const fieldsTestData = [
     validationErrorMsg: 'Please enter valid IP address (CIDR)',
     addBtnTestId: 'ip_networks-add-btn',
     tooltip_testid: 'signupTwo-tooltip-notification-ipNetworks',
-    tooltip_text: dictionary.en.signup_ipNetwork_tooltip
+    tooltip_text: dictionary.en.signup_ipNetwork_tooltip,
+    entryFieldPlaceholder: 'Add IP network'
   }
 ];
 
@@ -176,10 +180,11 @@ test.describe('Sign-up - step 2/2', async () => {
     tooltipTestId: string,
     tooltipText: string,
     page: Page,
-    addBtnTestId?: string
+    addBtnTestId?: string,
+    entryFieldPlaceholder?: string
   ) => {
     const input = page.getByTestId(testId);
-    await expect(page.getByTestId(labelId)).toContainText(label);
+    await expect(page.getByTestId(labelId)).toContainText(entryFieldPlaceholder ? entryFieldPlaceholder : label);
     await expectToBeVisibleAndEnabled(input);
     await expect(input).toBeEmpty();
 
@@ -208,7 +213,8 @@ test.describe('Sign-up - step 2/2', async () => {
         field.tooltip_testid,
         field.tooltip_text,
         page,
-        field.addBtnTestId
+        field.addBtnTestId,
+        field.entryFieldPlaceholder
       );
     }
 
@@ -264,6 +270,7 @@ test.describe('Sign-up - step 2/2', async () => {
   test.describe('Form submission', async () => {
     const submitAndWait = async (page: Page) => {
       await page.getByTestId('signup-submit-btn').click();
+      await page.getByTestId('form-confirmation-confirm-btn').click();
       await page.waitForURL('/sign-up');
     };
 

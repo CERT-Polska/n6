@@ -91,7 +91,21 @@ describe('<SignUpStepTwo />', () => {
 
       // data can be submitted now successfully
       await userEvent.click(submitButton);
+
+      // confirm submission on modal
+      const modalSubmitButton = screen.getByRole('button', {
+        name: dictionary['en']['edit_settings_api_key_confirmation_confirm_btn']
+      });
+      await userEvent.click(modalSubmitButton);
+
       expect(postRegisterSpy).toHaveBeenCalledWith(expect.any(FormData));
+      const submittedData = postRegisterSpy.mock.calls[0][0];
+
+      expect(submittedData.get('notification_emails')).toBe('mail1@mail.com');
+      expect(submittedData.get('asns')).toBe('1111');
+      expect(submittedData.get('fqdns')).toBe('test1.example.org');
+      expect(submittedData.get('ip_networks')).toBe('1.1.1.1/32');
+
       expect(changeStepMock).toHaveBeenCalledWith(3);
     },
     TEST_TIMEOUT

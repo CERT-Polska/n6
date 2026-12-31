@@ -37,7 +37,7 @@ source ./env_py3k/bin/activate
 First, install *Supervisor*:
 
 ```bash
-pip install supervisor
+uv pip install supervisor
 ```
 
 Then, create directories for Supervisor's configuration and log files.

@@ -1,4 +1,4 @@
-# Copyright (c) 2013-2025 NASK. All rights reserved.
+# Copyright (c) 2013-2026 NASK. All rights reserved.
 
 import argparse
 import contextlib
@@ -6,9 +6,9 @@ import copy
 import datetime
 import errno
 import functools
-import json
 import inspect
 import io
+import json
 import logging
 import operator
 import re
@@ -27,6 +27,12 @@ from typing import (
     Optional,
     Union,
 )
+from unittest.mock import (
+    MagicMock,
+    Mock,
+    patch,
+    sentinel,
+)
 
 import pyramid.testing
 from requests.exceptions import HTTPError
@@ -35,19 +41,16 @@ from sqlalchemy.orm.exc import (
     MultipleResultsFound,
     NoResultFound,
 )
-from unittest.mock import (
-    MagicMock,
-    Mock,
-    patch,
-    sentinel,
-)
 from webob.multidict import MultiDict
 
 from n6lib.class_helpers import (
     ORDINARY_MAGIC_METHOD_NAMES,
     properly_negate_eq,
 )
-from n6lib.common_helpers import ascii_str
+from n6lib.common_helpers import (
+    ascii_str,
+    parse_json_lines,
+)
 from n6sdk.tests._generic_helpers import TestCaseMixin as SDKTestCaseMixin
 
 
@@ -1222,6 +1225,196 @@ class JSONWhoseContentIsEqualTo(_ExpectedObjectPlaceholder):
             return False
         try:
             other_data = json.loads(other)
+        except ValueError:
+            return False
+        return self._data == other_data
+
+    def eq_test_for_same_type(self, other):
+        return self._data == other._data
+
+
+class JSONLinesWhoseContentIsEqualTo(_ExpectedObjectPlaceholder):
+
+    r"""
+    A class that implements a placeholder (somewhat similar to
+    `unittest.mock.ANY`) that compares equal only to such `str`,
+    `bytes` and `bytearray` instances that, when `json.loads()` is
+    applied to each (`\n`-separated) line of theirs, produce a list
+    of objects equal to the specified list of objects.
+
+    >>> jsonl1 = JSONLinesWhoseContentIsEqualTo([42, {'k': 'v'}])
+    >>> jsonl1
+    JSONLinesWhoseContentIsEqualTo([42, {'k': 'v'}])
+    >>> JSONLinesWhoseContentIsEqualTo(data=[42, {'k': 'v'}])  # only repr slightly different
+    JSONLinesWhoseContentIsEqualTo(data=[42, {'k': 'v'}])
+
+    >>> jsonl1 == b'42\n{"k": "v"}'
+    True
+    >>> jsonl1 == '42\n{"k": "v"}\n'
+    True
+    >>> jsonl1 == b'\r 42 \r\n\r\t {"k":"v"} \t\r\n'
+    True
+    >>> jsonl1 == b'\r 42 \r\n\r\t {"k":"v"} \t\r\n '
+    False
+
+    >>> jsonl1 == '42\n{"k": "v"}'
+    True
+    >>> b'42\n{"k": "v"}' == jsonl1
+    True
+    >>> '42\n{"k": "v"}' == jsonl1
+    True
+    >>> jsonl1 != b'42\n{"k": "v"}'
+    False
+    >>> jsonl1 != '42\n{"k": "v"}'
+    False
+    >>> b'42\n{"k": "v"}' != jsonl1
+    False
+    >>> '42\n{"k": "v"}' != jsonl1
+    False
+
+    >>> jsonl2 = JSONLinesWhoseContentIsEqualTo([42, 'spam', [42, {'k': 'v'}]])
+    >>> jsonl2 == b'42\n"spam"\n[42, {"k": "v"}]\n'
+    True
+    >>> jsonl2 == '42\n"spam"\n[42, {"k": "v"}]\n'
+    True
+    >>> b'42\n"spam"\n[42, {"k": "v"}]\n' == jsonl2
+    True
+    >>> '42\n"spam"\n[42, {"k": "v"}]\n' == jsonl2
+    True
+    >>> jsonl2 != b'42\n"spam"\n[42, {"k": "v"}]\n'
+    False
+    >>> jsonl2 != '42\n"spam"\n[42, {"k": "v"}]\n'
+    False
+    >>> b'42\n"spam"\n[42, {"k": "v"}]\n' != jsonl2
+    False
+    >>> '42\n"spam"\n[42, {"k": "v"}]\n' != jsonl2
+    False
+
+    >>> jsonl1 == b'42\n"another"\n'
+    False
+    >>> jsonl1 == '444442\n{"k": "v"}'
+    False
+    >>> jsonl1 == b'[42, {"k": "v"}]'
+    False
+    >>> jsonl1 == '"k"'
+    False
+    >>> jsonl1 == b'foo'
+    False
+    >>> jsonl1 == [42, {"k": "v"}]
+    False
+    >>> jsonl1 == 42
+    False
+    >>> jsonl1 == jsonl2
+    False
+    >>> b'42\n"another"\n' == jsonl1
+    False
+    >>> '444442\n{"k": "v"}' == jsonl1
+    False
+    >>> b'[42, {"k": "v"}]' == jsonl1
+    False
+    >>> '"k"' == jsonl1
+    False
+    >>> b'foo' == jsonl1
+    False
+    >>> [42, {"k": "v"}] == jsonl1
+    False
+    >>> 42 == jsonl1
+    False
+    >>> jsonl2 == jsonl1
+    False
+
+    >>> jsonl1 != b'42\n"another"\n'
+    True
+    >>> jsonl1 != '444442\n{"k": "v"}'
+    True
+    >>> jsonl1 != b'[42, {"k": "v"}]'
+    True
+    >>> jsonl1 != '"k"'
+    True
+    >>> jsonl1 != b'foo'
+    True
+    >>> jsonl1 != [42, {"k": "v"}]
+    True
+    >>> jsonl1 != 42
+    True
+    >>> b'42\n"another"\n' != jsonl1
+    True
+    >>> '444442\n{"k": "v"}' != jsonl1
+    True
+    >>> b'[42, {"k": "v"}]' != jsonl1
+    True
+    >>> '"k"' != jsonl1
+    True
+    >>> b'foo' != jsonl1
+    True
+    >>> [42, {"k": "v"}] != jsonl1
+    True
+    >>> 42 != jsonl1
+    True
+
+    >>> jsonl1 == jsonl1
+    True
+    >>> jsonl1 == JSONLinesWhoseContentIsEqualTo(data=[42, {'k': 'v'}])
+    True
+    >>> JSONLinesWhoseContentIsEqualTo(data=[42, {'k': 'v'}]) == jsonl1
+    True
+    >>> jsonl1 != jsonl1
+    False
+    >>> jsonl1 != JSONLinesWhoseContentIsEqualTo(data=[42, {'k': 'v'}])
+    False
+    >>> JSONLinesWhoseContentIsEqualTo(data=[42, {'k': 'v'}]) != jsonl1
+    False
+
+    >>> jsonl1 == JSONLinesWhoseContentIsEqualTo(data=[444442, {'k': 'v'}])
+    False
+    >>> JSONLinesWhoseContentIsEqualTo(data=[444442, {'k': 'v'}]) == jsonl1
+    False
+    >>> jsonl1 != JSONLinesWhoseContentIsEqualTo(data=[444442, {'k': 'v'}])
+    True
+    >>> JSONLinesWhoseContentIsEqualTo(data=[444442, {'k': 'v'}]) != jsonl1
+    True
+
+    >>> jsonl1 == jsonl2
+    False
+    >>> jsonl2 == jsonl1
+    False
+    >>> jsonl1 != jsonl2
+    True
+    >>> jsonl2 != jsonl1
+    True
+
+    >>> jsonl1 == bytearray(b'42\n{"k": "v"}')
+    True
+    >>> bytearray(b'42\n{"k": "v"}') == jsonl1
+    True
+    >>> jsonl1 != bytearray(b'42\n{"k": "v"}')
+    False
+    >>> bytearray(b'42\n{"k": "v"}') != jsonl1
+    False
+    >>> jsonl1 == bytearray(b'42\n"another"\n')
+    False
+    >>> bytearray(b'42123\n{"k": "v"}') == jsonl1
+    False
+    >>> jsonl1 != bytearray(b'42123\n{"k": "v"}')
+    True
+    >>> bytearray(b'42\n"another"\n') != jsonl1
+    True
+
+    >>> jsonl3 = JSONLinesWhoseContentIsEqualTo([])
+    >>> jsonl3 == '' and jsonl3 == b'' and jsonl3 == bytearray(b'')
+    True
+    >>> jsonl3 != '' or jsonl3 != b'' or jsonl3 != bytearray(b'')
+    False
+    """
+
+    def __init__(self, data):
+        self._data = data
+
+    def eq_test(self, other):
+        if not isinstance(other, (str, bytes, bytearray)):
+            return False
+        try:
+            other_data = parse_json_lines(other)
         except ValueError:
             return False
         return self._data == other_data

@@ -1,10 +1,14 @@
-# Copyright (c) 2013-2025 NASK. All rights reserved.
+# Copyright (c) 2013-2026 NASK. All rights reserved.
 
+from __future__ import annotations
+
+import ast
 import base64
 import collections
 import datetime
 import functools
 import operator
+import types
 from collections.abc import (
     Callable,
     Generator,
@@ -21,7 +25,6 @@ from typing import (
     Final,
     Optional,
     TypeVar,
-    Union,
 )
 
 import sqlalchemy.event
@@ -32,9 +35,14 @@ from sqlalchemy import (
     func as sqla_func,
     or_,
     and_,
+    null,
 )
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.orm import Query
+from sqlalchemy.pool import (
+    NullPool,
+    QueuePool,
+)
 from sqlalchemy.sql.expression import ColumnElement
 from sqlalchemy.util import KeyedTuple as FetchedRow
 
@@ -44,6 +52,7 @@ from n6lib.common_helpers import (
     PY_NON_ASCII_ESCAPED_WITH_BACKSLASHREPLACE_HANDLER_REGEX,
     ascii_str,
     as_str_with_minimum_esc,
+    import_by_dotted_name,
     iter_grouped_by_attr,
     make_exc_ascii_str,
     memoized,
@@ -250,6 +259,37 @@ class N6DataBackendAPI:
         ",NO_ZERO_DATE"                 # <- non-default restriction
         ",NO_ZERO_IN_DATE"              # <- non-default restriction
         "'")
+    EVENT_DB_GENERIC_DEFAULT_SESSION_VARIABLES = types.MappingProxyType(dict(
+        sql_mode=EVENT_DB_SQL_MODE,
+        time_zone="'+00:00'",
+        wait_timeout=7200,
+    ))
+    EVENT_DB_POOL_CLASS_TO_DEFAULT_SESSION_VARIABLES = types.MappingProxyType({
+        QueuePool: types.MappingProxyType(dict(
+            EVENT_DB_GENERIC_DEFAULT_SESSION_VARIABLES,
+            # *Important*: the value of `wait_timeout` must be *greater* than the
+            # `pool_recycle` argument to the SQL Alchemy engine constructor (see
+            # below: `EVENT_DB_POOL_CLASS_TO_DEFAULT_ENGINE_KWARGS[QueuePool]`...).
+            wait_timeout=400,
+        )),
+        NullPool: types.MappingProxyType(dict(
+            EVENT_DB_GENERIC_DEFAULT_SESSION_VARIABLES,
+            wait_timeout=30,   # <- enough to keep connections in `TIME_WAIT` state
+        )),
+    })
+    EVENT_DB_POOL_CLASS_TO_DEFAULT_ENGINE_KWARGS = types.MappingProxyType({
+        QueuePool: types.MappingProxyType(dict(
+            pool_pre_ping=True,
+            pool_recycle=300,
+            pool_timeout=20,
+            pool_size=4,
+            max_overflow=4,
+        )),
+        NullPool: types.MappingProxyType(dict(
+            pool_pre_ping=True,
+            pool_reset_on_return=None,
+        )),
+    })
 
     __db_config_guard = collections.deque([None])
 
@@ -306,24 +346,61 @@ class N6DataBackendAPI:
                 self.EVENT_DB_CONNECT_CHARSET_DEFAULT),
             use_unicode=True,
             binary_prefix=True)
-        pool_options = dict(              # (<- TODO later: make these options configurable...)
-            pool_pre_ping=True,
-            pool_recycle=3600,   # (<- needs to be less than `wait_timeout`; see below...)
-            pool_timeout=20,
-            pool_size=15,
-            max_overflow=12)
+
+        pool_class = self._get_pool_class(settings)
+        engine_extra_kwargs = self._get_engine_extra_kwargs(settings, pool_class)
         engine = engine_from_config(
             settings,
             'sqlalchemy.',
             isolation_level='REPEATABLE READ',
             connect_args=connect_args,
-            **pool_options)
+            poolclass=pool_class,
+            **engine_extra_kwargs)
+        session_variables = self._get_session_variables(settings, pool_class)
         self._install_session_variables_setter(
             engine,
-            wait_timeout="7200",        # (<- TODO later: make these variables configurable...)
-            sql_mode=self.EVENT_DB_SQL_MODE,
-            time_zone="'+00:00'")
+            **session_variables)
         self.configure_db_session(engine)
+
+    def _get_pool_class(self, settings):
+        pool_class = settings.get('event_db.connection_pool_class', QueuePool)
+        if isinstance(pool_class, str):
+            if '.' not in pool_class:
+                pool_class = f'sqlalchemy.pool.{pool_class}'
+            pool_class = import_by_dotted_name(pool_class)
+        return pool_class
+
+    def _get_engine_extra_kwargs(self, settings, pool_class):
+        option_name = 'event_db.engine_extra_kwargs'
+        option_value = self._get_dict_option(settings, option_name)
+        return {
+            **self.EVENT_DB_POOL_CLASS_TO_DEFAULT_ENGINE_KWARGS.get(
+                pool_class,
+                {},
+            ),
+            **option_value,
+        }
+
+    def _get_session_variables(self, settings, pool_class):
+        option_name = 'event_db.session_variables'
+        option_value = self._get_dict_option(settings, option_name)
+        return {
+            **self.EVENT_DB_POOL_CLASS_TO_DEFAULT_SESSION_VARIABLES.get(
+                pool_class,
+                self.EVENT_DB_GENERIC_DEFAULT_SESSION_VARIABLES,
+            ),
+            **option_value,
+        }
+
+    def _get_dict_option(self, settings, option_name):
+        option_value = settings.get(option_name, {})
+        if isinstance(option_value, str):
+            option_value = ast.literal_eval(option_value)
+        if not isinstance(option_value, dict):
+            raise TypeError(
+                f'`{option_name}` should be an instance of dict, '
+                f'not of {type(option_value).__qualname__}')
+        return option_value
 
     def _install_session_variables_setter(self, engine, **session_variables):
         setter_sql = 'SET ' + ' , '.join(
@@ -350,7 +427,7 @@ class N6DataBackendAPI:
     def get_the_most_frequent_categories(self,
                                          auth_data: AuthData,
                                          access_filtering_conditions: list[ColumnElement],
-                                         since: DateTime) -> tuple[str]:
+                                         since: DateTime) -> tuple[str, ...]:
         if not access_filtering_conditions:
             raise AssertionError('filtering conditions not provided')
         query_processor = _DailyEventsCountsQueryProcessor(
@@ -471,6 +548,11 @@ class N6DataBackendAPI:
                 'the `client` parameter is *not* expected for the '
                 '"inside" access zone (something wrong with the '
                 'parameter cleaning?)')
+        if 'client.not' in params:
+            raise AssertionError(
+                'the `client.not` parameter is *not* expected for '
+                'the "inside" access zone (something wrong with the '
+                'parameter cleaning?)')
         return self._generate_result_dicts(params,
                                            data_spec,
                                            access_zone_conditions,
@@ -519,11 +601,13 @@ class N6DataBackendAPI:
         goes wrong.
         """
         client_org_ids = params.pop('client', None) or None
+        client_not_org_ids = params.pop('client.not', None) or None
         return self._generate_result_dicts(params,
                                            data_spec,
                                            access_zone_conditions,
                                            access_zone='threats',
-                                           client_org_ids=client_org_ids)
+                                           client_org_ids=client_org_ids,
+                                           client_not_org_ids=client_not_org_ids)
 
     def search_events(self,
                       auth_data: AuthData,  # noqa (not used but accepted for consistency)
@@ -567,11 +651,13 @@ class N6DataBackendAPI:
         goes wrong.
         """
         client_org_ids = params.pop('client', None) or None
+        client_not_org_ids = params.pop('client.not', None) or None
         return self._generate_result_dicts(params,
                                            data_spec,
                                            access_zone_conditions,
                                            access_zone='search',
-                                           client_org_ids=client_org_ids)
+                                           client_org_ids=client_org_ids,
+                                           client_not_org_ids=client_not_org_ids)
 
     def _generate_result_dicts(self,
                                params: ParamsDict,
@@ -579,6 +665,7 @@ class N6DataBackendAPI:
                                access_zone_conditions: AccessZoneConditionsDict,
                                access_zone: AccessZone,
                                client_org_ids: Optional[list[str]],
+                               client_not_org_ids: Optional[list[str]] = None,
                                ) -> Iterator[ResultDict]:
         """
         Common code for the report_inside/report_threats/search_events methods.
@@ -588,11 +675,12 @@ class N6DataBackendAPI:
                 A dictionary of cleaned (appropriately for the given
                 `access_zone`) and deanonymized request parameters (in
                 our parlance -- a *cleaned params dict*), but after
-                removing from it the "client" item if it was present
-                (note: if its value is needed, it should be given as
-                the `client_org_ids` argument instead). Additional
-                expectation: the dictionary should always contain
-                the "time.min" item.
+                removing from it the "client" and client.not" items,
+                if any of them was present (note: if any of them needs
+                to be specified, it should be given as, respectively,
+                the `client_org_ids` or `client_not_org_ids` argument,
+                instead). Additional expectation: the dictionary should
+                always contain the "time.min" item.
             `data_spec`:
                 An n6lib.data_spec.N6DataSpec instance.
             `access_zone_conditions`:
@@ -603,10 +691,15 @@ class N6DataBackendAPI:
                 The requested resource's access zone (a `str`; one of
                 those in n6lib.auth_api.ACCESS_ZONES).
             `client_org_ids`:
-                A non-empty list of client organization ids (to
-                constraint the results to events owned by at least
-                one of the specified clients) **or** None (if no such
-                constraint is desired).
+                A non-empty list of client organization ids -- to
+                narrow the results to events owned by at least one
+                of the specified clients; **or** None -- if no such
+                constraint is desired.
+            `client_not_org_ids`:
+                A non-empty list of client organization ids -- to
+                narrow the results to events **not** owned by any
+                of the specified clients; **or** None -- if no such
+                constraint is desired.
 
         Returns:
             An iterator that yields dicts, each containing the data of
@@ -625,11 +718,13 @@ class N6DataBackendAPI:
         opt_limit = self._pop_opt_limit(params)
         time_constraints = self._pop_time_constraints(params)
         self._delete_opt_prefixed_params(params)
-        self._assert_internal_guarantees(params, access_zone, client_org_ids)
+        self._assert_internal_guarantees(
+            params, access_zone, client_org_ids, client_not_org_ids)
         query_processor = _EventsQueryProcessor(
             access_filtering_conditions=access_filtering_conditions,
-            client_org_ids=client_org_ids,
             data_spec=data_spec,
+            client_org_ids=client_org_ids,
+            client_not_org_ids=client_not_org_ids,
             day_step=self.day_step,
             opt_limit=opt_limit,
             time_constraints=time_constraints,
@@ -677,16 +772,20 @@ class N6DataBackendAPI:
                                     params: ParamsDict,
                                     access_zone: AccessZone,
                                     client_org_ids: Optional[list[str]],
+                                    client_not_org_ids: Optional[list[str]],
                                     ) -> None:
         # (the conditions asserted below should be already
         # guaranteed by some code in this class)
         assert 'client' not in params
+        assert 'client.not' not in params
         assert access_zone in ACCESS_ZONES
         if access_zone == 'inside':
             assert (client_org_ids is not None
                     and len(client_org_ids) == 1)
+            assert client_not_org_ids is None
         else:
             assert client_org_ids or client_org_ids is None
+            assert client_not_org_ids or client_not_org_ids is None
 
 
 class N6TestDataBackendAPI(N6DataBackendAPI):
@@ -701,10 +800,12 @@ class N6TestDataBackendAPI(N6DataBackendAPI):
                                access_zone_conditions: AccessZoneConditionsDict,
                                access_zone: AccessZone,
                                client_org_ids: Optional[list[str]],
+                               client_not_org_ids: Optional[list[str]] = None,
                                ) -> Iterator[ResultDict]:
         params, client_id_or_none = self._adapt_to_random_event_interface(access_zone,
                                                                           params,
-                                                                          client_org_ids)
+                                                                          client_org_ids,
+                                                                          client_not_org_ids)
         opt_limit = 0
         opt_limit_vals = params.get('opt.limit')
         if opt_limit_vals:
@@ -723,20 +824,27 @@ class N6TestDataBackendAPI(N6DataBackendAPI):
                                          access_zone: AccessZone,
                                          params: ParamsDict,
                                          client_org_ids: Optional[list[str]],
+                                         client_not_org_ids: Optional[list[str]],
                                          ) -> tuple[ParamsDict, Optional[str]]:
         # (the conditions asserted below should be already
         # guaranteed by some code in N6DataBackendAPI)
         assert 'client' not in params
+        assert 'client.not' not in params
         assert access_zone in ACCESS_ZONES
         if access_zone == 'inside':
             assert (client_org_ids is not None
                     and len(client_org_ids) == 1)
+            assert client_not_org_ids is None
             return params, client_org_ids[0]
         else:
             if client_org_ids:
                 params['client'] = client_org_ids
             else:
                 assert client_org_ids is None
+            if client_not_org_ids:
+                params['client.not'] = client_not_org_ids
+            else:
+                assert client_not_org_ids is None
             return params, None
 
 
@@ -754,7 +862,8 @@ class _BaseQueryProcessor:
 
     def __init__(self,
                  access_filtering_conditions: list[ColumnElement],
-                 client_org_ids: Optional[list[str]]):
+                 client_org_ids: Optional[list[str]],
+                 client_not_org_ids: Optional[list[str]] = None):
         """
         Initialize the query processor.
 
@@ -763,15 +872,22 @@ class _BaseQueryProcessor:
                 A non-empty list of SQLAlchemy conditions (see:
                 `n6lib.auth_api.AuthAPI.get_access_info()`).
             `client_org_ids`:
-                A non-empty list of client organization ids (to
-                constraint the results to events owned by at least
-                one of the specified clients) **or** None (if no such
-                constraint is desired).
+                A non-empty list of client organization ids -- to
+                narrow the results to events owned by at least one
+                of the specified clients; **or** None -- if no such
+                constraint is desired.
+            `client_not_org_ids` (defaults to None):
+                A non-empty list of client organization ids -- to
+                narrow the results to events **not** owned by any
+                of the specified clients; **or** None -- if no such
+                constraint is desired.
         """
         assert access_filtering_conditions
         assert client_org_ids or client_org_ids is None
+        assert client_not_org_ids or client_not_org_ids is None
         self._access_filtering_conditions = access_filtering_conditions
         self._client_org_ids = client_org_ids
+        self._client_not_org_ids = client_not_org_ids
 
     def query__access_filtering(self, query: Query) -> Query:
         assert self._access_filtering_conditions
@@ -780,10 +896,22 @@ class _BaseQueryProcessor:
 
     def query__client_filtering(self, query: Query) -> Query:
         client_org_ids = self._client_org_ids
-        if client_org_ids is not None:
-            assert client_org_ids
-            client_column = getattr(self.client_asoc_model_class, self.client_asoc_column)
-            query = query.filter(client_column.in_(client_org_ids))
+        client_not_org_ids = self._client_not_org_ids
+        client_column = getattr(self.client_asoc_model_class, self.client_asoc_column)
+        if client_not_org_ids:
+            client_not_cond = client_column.notin_(client_not_org_ids)
+            if not client_org_ids:
+                # If `client` is *not* given, but `clinet.not` *is*, we
+                # want to include also events to which *no* client orgs
+                # are assigned (see also: the `_EventsQueryProcessor`'s
+                # method `_build_query_base_for_single_step()`).
+                client_not_cond = or_(
+                    client_column.is_(null()),
+                    client_not_cond)
+            query = query.filter(client_not_cond)
+        if client_org_ids:
+            client_cond = client_column.in_(client_org_ids)
+            query = query.filter(client_cond)
         return query
 
     @contextmanager
@@ -835,7 +963,7 @@ class _DailyEventsCountsQueryProcessor(_BaseQueryProcessor):
         query = query.order_by('events_time')
         return query
 
-    def get_the_most_frequent_events_categories(self, since: DateTime) -> tuple[str]:
+    def get_the_most_frequent_events_categories(self, since: DateTime) -> tuple[str, ...]:
         category_to_count = {}
         query = self._build_query_for_the_most_frequent_events_categories(since)
         with self.handling_db_api_error():
@@ -962,7 +1090,7 @@ class _EventsQueryProcessor(_BaseQueryProcessor):
     def __init__(self,
                  data_spec: N6DataSpec,
                  day_step: int,
-                 opt_limit: int,
+                 opt_limit: Optional[int],
                  time_constraints: tuple[DateTime, Optional[DateTime], Optional[DateTime]],
                  filtering_params: ParamsDict,
                  **kwargs):
@@ -1058,7 +1186,7 @@ class _EventsQueryProcessor(_BaseQueryProcessor):
 
     @staticmethod
     def _allowed_to_have_query_func(param_key: str) -> bool:
-        return param_key != 'client' and not param_key.startswith(('time.', 'opt.'))
+        return param_key != 'client' and not param_key.startswith(('client.', 'time.', 'opt.'))
 
 
     def _build_query_base(self) -> Query:
@@ -1142,7 +1270,7 @@ class _EventsQueryProcessor(_BaseQueryProcessor):
                 Callable[[], int],
                 Callable[[], bool]]:
 
-        _opt_limit: Final[int] = self._opt_limit
+        _opt_limit: Final[Optional[int]] = self._opt_limit
         _results_counter: int = 0
 
         def produce_result_or_none(same_id_rows: Sequence[FetchedRow]) -> Optional[ResultDict]:
@@ -1258,13 +1386,23 @@ class _EventsQueryProcessor(_BaseQueryProcessor):
         query = self._query_base.filter(and_(
             compare_to_time_lower(self.queried_model_class.time),
             compare_to_time_upper(self.queried_model_class.time)))
-        if self._client_org_ids is not None:
-            query = query.join(
+        if self._client_org_ids or self._client_not_org_ids:
+            join_args = (
                 self.client_asoc_model_class,
                 and_(
                     self.client_asoc_model_class.id == self.queried_model_class.id,
                     compare_to_time_lower(self.client_asoc_model_class.time),
-                    compare_to_time_upper(self.client_asoc_model_class.time)))
+                    compare_to_time_upper(self.client_asoc_model_class.time),
+                ),
+            )
+            if self._client_org_ids:
+                query = query.join(*join_args)
+            else:
+                # If `client` is *not* given, but `clinet.not` *is*, we
+                # want to include also events to which *no* client orgs
+                # are assigned (see also: the `_BaseQueryProcessor`'s
+                # method `query__client_filtering()`).
+                query = query.outerjoin(*join_args)
         query = query.order_by(self.queried_model_class.time.desc())
         return query
 
@@ -1345,7 +1483,7 @@ class _EventsQueryProcessor(_BaseQueryProcessor):
 
     def _make_result_dict(self,
                           same_id_rows: Sequence[FetchedRow],
-                          ) -> Optional[ResultDict]:
+                          ) -> ResultDict:
         # Note: here we assume that the only fields that may vary in
         # fetched rows having the same `id` are: `ip`, `asn` and `cc`
         # (because of the database denormalization we employ), but we
@@ -1437,12 +1575,11 @@ class _EventsQueryProcessor(_BaseQueryProcessor):
                 param_urls_norm = None
             url_norm_cache[url_norm_brief] = normalizer, param_urls_norm
 
-        NormalizedURL = Union[str, bytes]  # noqa
-        normalizer: Callable[[bytes], NormalizedURL]
-        param_urls_norm: Optional[Set[NormalizedURL]]
+        normalizer: Callable[[bytes], str | bytes]
+        param_urls_norm: Optional[Set[str | bytes]]
 
         url_orig_bin: bytes = base64.urlsafe_b64decode(url_orig_b64)
-        url_normalized: NormalizedURL = normalizer(url_orig_bin)
+        url_normalized: str | bytes = normalizer(url_orig_bin)
 
         if param_urls_norm is not None and url_normalized not in param_urls_norm:
             # application-level filtering
@@ -1466,8 +1603,6 @@ class _EventsQueryProcessor(_BaseQueryProcessor):
 
         return result_dict
 
-    _NormalizedURL = TypeVar('_NormalizedURL', bytes, str)
-
     @staticmethod
     def _call_silencing_decode_err(normalizer: Callable[[bytes], _NormalizedURL],
                                    url: bytes,
@@ -1487,3 +1622,6 @@ class _EventsQueryProcessor(_BaseQueryProcessor):
                     result_dict.get('modified', 'not set')))
         except (AttributeError, ValueError, TypeError):  # a bit of paranoia :)
             return '(@unknown event)'
+
+
+_NormalizedURL = TypeVar('_NormalizedURL', bytes, str)

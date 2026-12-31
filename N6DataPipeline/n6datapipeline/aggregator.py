@@ -1,28 +1,44 @@
-# Copyright (c) 2013-2025 NASK. All rights reserved.
+# Copyright (c) 2013-2026 NASK. All rights reserved.
 
-import collections
-import datetime
+from __future__ import annotations
+
+import contextvars
+import datetime as dt
 import contextlib
 import functools
-import io
+import gc
 import itertools
 import json
+import operator
 import os
 import os.path
 import pickle
 import signal
+import sys
 import tempfile
 import weakref
-import zlib
-from collections.abc import Callable
-from pathlib import Path
+from bisect import (
+    bisect_right,
+    insort_right,
+)
+from collections.abc import (
+    Callable,
+    Generator,
+    Iterator,
+    Sequence,
+)
 from typing import (
-    BinaryIO,
+    Any,
+    Final,
+    IO,
     ClassVar,
+    TypeVar,
     Union,
+    cast,
 )
 
 from pika.exceptions import AMQPError
+from sortedcontainers import SortedSet
 from typing_extensions import Self
 
 from n6datapipeline.base import (
@@ -33,12 +49,13 @@ from n6datapipeline.base import (
 from n6lib.class_helpers import attr_repr
 from n6lib.common_helpers import (
     ascii_str,
-    get_unseen_cause_or_context_exc,
     make_exc_ascii_str,
+    walk_exception_chain,
 )
 from n6lib.config import (
     ConfigError,
     ConfigMixin,
+    ConfigSection,
 )
 from n6lib.datetime_helpers import (
     timestamp_from_datetime,
@@ -47,7 +64,9 @@ from n6lib.datetime_helpers import (
 from n6lib.file_helpers import (
     AnyPath,
     FileAccessor,
-    as_path,
+    FilesystemExclusiveFlag,
+    HardenedBinaryWriter,
+    read_chunks,
 )
 from n6lib.log_helpers import (
     get_logger,
@@ -60,16 +79,24 @@ LOGGER = get_logger(__name__)
 
 
 # time to wait for the next event before suppressed event is generated
-AGGREGATE_WAIT = datetime.timedelta(hours=12)
+AGGREGATE_WAIT = dt.timedelta(hours=12)
 
 # time after which a source is considered inactive (cleanup should be triggered)
-SOURCE_INACTIVITY_TIMEOUT = datetime.timedelta(hours=24)
+SOURCE_INACTIVITY_TIMEOUT = dt.timedelta(hours=24)
 
 # in seconds, tick between checks of inactive sources
-TICK_TIMEOUT = 3600
+INACTIVITY_CHECK_TICK = 3600
 
 # pickle protocol version (used to store the aggregator's state...)
 STATE_PICKLE_PROTOCOL = 5
+
+# each payload in the payload storage is prefixed
+# with `P` + bytes representation of the group id
+PAYLOAD_BYTES_PREFIX = b'P'
+PAYLOAD_ID_BYTES_START = len(PAYLOAD_BYTES_PREFIX)
+PAYLOAD_ID_BYTES_LENGTH = RecordDict.data_spec.id.max_length // 2
+PAYLOAD_ID_BYTES_STOP = PAYLOAD_ID_BYTES_START + PAYLOAD_ID_BYTES_LENGTH
+PAYLOAD_ID_BYTES_SLICE = slice(PAYLOAD_ID_BYTES_START, PAYLOAD_ID_BYTES_STOP)
 
 
 class AggregatorStateIntegrityError(Exception):
@@ -86,14 +113,12 @@ class AggregatorStateIntegrityError(Exception):
             yield
         except AggregatorStateIntegrityError as exc:
             error_msg = (
-                f'Aggregator state integrity error ({ascii_str(exc)}), '
-                f'concerning the data stored in the aggregator data '
-                f'file and/or the payload storage file! Sorry, you may '
-                f'need to deal with the problem manually! (it may even '
-                f'mean, in the worst case, that the only option is to '
-                f'delete the aggregator state data files to let them '
-                f'be re-created from scratch, accepting that the '
-                f'previous aggregation state has been lost)')
+                f'Aggregator state integrity error ({ascii_str(exc)}) '
+                f'occurred, concerning the data stored in the aggregator '
+                f'data file and/or the payload storage file! Sorry, both '
+                f'are slated for deletion, which means that the current '
+                f'aggregation is lost, so it will need to be re-built '
+                f'by the aggregator from scratch.')
             with contextlib.suppress(Exception):
                 LOGGER.critical(error_msg)
             raise SystemExit(error_msg) from exc
@@ -101,98 +126,120 @@ class AggregatorStateIntegrityError(Exception):
 
 class PayloadHandle:
 
-    __slots__ = ('offset', 'size')
+    __slots__ = ('offset', 'size', 'id_bytes')
 
-    # * Interface for `PayloadStorage` (it sets/gets these instance attrs):
+    # * Interface for `PayloadStorage` only:
 
     offset: int
     size: int
+    id_bytes: bytes
 
-    # * Public interface (mainly for `HiFreqEventData`):
+    def are_payload_bytes_valid(self, payload_bytes) -> bool:
+        return (
+            payload_bytes.startswith(PAYLOAD_BYTES_PREFIX)
+            and payload_bytes[PAYLOAD_ID_BYTES_SLICE] == self.id_bytes
+            and len(payload_bytes) == self.size
+        )
 
-    @classmethod
-    def from_payload(cls, payload: dict) -> Self:
-        payload_bytes = cls._bytes_from_payload(payload)
-        return cls(payload_bytes)
+    # * Public interface (mainly for `AggregationGroup`):
 
-    @classmethod
-    def from_payload_bytes(cls, payload_bytes: bytes) -> Self:
-        # It is used to handle the legacy *aggregator data* file format...
-        if not payload_bytes:
-            raise AggregatorStateIntegrityError('empty payload bytes?!')
-        return cls(payload_bytes)
-
-    def load(self) -> dict:
-        payload_storage = PayloadStorage.get_existing_instance()
-        payload_bytes = payload_storage.load_payload_bytes(self)
-        return self._payload_from_bytes(payload_bytes)
-
-    # * Non-public initializer:
-
-    def __init__(self, payload_bytes: bytes):
+    def __init__(self, payload: dict[str, Any]):
+        self.id_bytes = bytes.fromhex(payload['id'])
+        assert len(self.id_bytes) == PAYLOAD_ID_BYTES_LENGTH
+        payload_bytes = self._bytes_from_payload(payload)
         payload_storage = PayloadStorage.get_existing_instance()
         payload_storage.save_payload_bytes(self, payload_bytes)
         assert hasattr(self, 'offset')
         assert hasattr(self, 'size')
 
+    def load(self) -> dict[str, Any]:
+        payload_storage = PayloadStorage.get_existing_instance()
+        payload_bytes = payload_storage.load_payload_bytes(self)
+        return self._payload_from_bytes(payload_bytes)
+
     # * Pickle hooks:
 
-    def __getstate__(self) -> tuple[int, int]:
-        return self.offset, self.size
+    def __getstate__(self) -> tuple[int, int, bytes]:
+        return self.offset, self.size, self.id_bytes
 
-    def __setstate__(self, state: tuple[int, int]) -> None:
-        self.offset, self.size = state
+    def __setstate__(self, state: tuple[int, int, bytes]) -> None:
+        self.offset, self.size, self.id_bytes = state
 
     # * Private helpers:
 
-    @staticmethod
-    def _bytes_from_payload(payload: dict, *,
+    def _bytes_from_payload(self, payload: dict[str, Any], *,
                             # (param below: just a micro-optimization hack...)
+                            __prefix=PAYLOAD_BYTES_PREFIX,
                             __pickle=functools.partial(
                                 pickle.dumps,
                                 protocol=STATE_PICKLE_PROTOCOL,
                             )) -> bytes:
-        return b'P' + __pickle(payload)
+        return b'%b%b%b'% (__prefix, self.id_bytes, __pickle(payload))
 
-    @staticmethod
-    def _payload_from_bytes(payload_bytes: bytes, *,
+    def _payload_from_bytes(self, payload_bytes: bytes, *,
                             # (params below: just a micro-optimization hack...)
-                            __startswith=bytes.startswith,
-                            __decompress=zlib.decompress,
-                            __unpickle=pickle.loads) -> dict:
-        if __startswith(payload_bytes, b'C'):                           # noqa
-            # Handling the legacy *compressed* payload bytes format...
-            payload_bytes = __decompress(payload_bytes[1:])
-        assert __startswith(payload_bytes, b'P')                        # noqa
-        return __unpickle(payload_bytes[1:])
+                            __pickled_datat_start=PAYLOAD_ID_BYTES_STOP,
+                            __memoryview=memoryview,
+                            __unpickle=pickle.loads) -> dict[str, Any]:
+        return __unpickle(__memoryview(payload_bytes)[__pickled_datat_start:])
 
 
 class PayloadStorage:
-
-    # (see `PayloadHandle._bytes_from_payload()`/`._payload_from_bytes()`...)
-    _PAYLOAD_BYTES_PREFIXES = (b'P', b'C')
 
     _get_instance: ClassVar[
         Callable[[], Union[Self, None]]
     ] = staticmethod(lambda: None)
 
-    _payload_storage_path: Path
-    _payload_storage_file: io.BufferedRandom
-    _payload_handles: list[PayloadHandle]
+    _aggr_data: AggregatorData
+    _prev_payload_handle: PayloadHandle | None
+    _writer: HardenedBinaryWriter
 
     # * Public interface:
 
-    def __init__(self, payload_storage_path: AnyPath) -> None:
+    def __init__(
+        self,
+        payload_storage_path: AnyPath,
+        aggr_data: AggregatorData,
+        *,
+        existing: bool,
+    ):
         cls = self.__class__
         if cls._get_instance() is not None:
             raise RuntimeError(
                 f'active instance of {cls.__qualname__} already exists',
             )
-        actual_path = as_path(payload_storage_path)
-        actual_path.touch(0o600, exist_ok=True)
-        self._payload_storage_path = actual_path
-        self._payload_storage_file = actual_path.open('r+b')
-        self._payload_handles = []
+
+        self._aggr_data = aggr_data
+        self._prev_payload_handle = None
+
+        try:
+            if existing:
+                try:
+                    self._writer = HardenedBinaryWriter(
+                        payload_storage_path,
+                        exist_ok=True,
+                        missing_ok=False,
+                    )
+                except FileNotFoundError as exc:
+                    raise AggregatorStateIntegrityError(
+                        f'an error occurred while trying to '
+                        f'open the existing payload storage '
+                        f'in {str(payload_storage_path)}: '
+                        f'{make_exc_ascii_str(exc)}'
+                    ) from exc
+            else:
+                self._writer = HardenedBinaryWriter(
+                    payload_storage_path,
+                    exist_ok=False,
+                    missing_ok=True,
+                    creation_permission_mode=0o600,
+                )
+        except HardenedBinaryWriter.IntegrityError as exc:
+            raise AggregatorStateIntegrityError(
+                f'a payload storage integrity problem '
+                f'detected: {make_exc_ascii_str(exc)}'
+            ) from exc
+
         cls._get_instance = weakref.ref(self)
 
     @classmethod
@@ -202,165 +249,350 @@ class PayloadStorage:
             raise RuntimeError(f'no active instance of {cls.__qualname__}')
         return inst
 
-    def associate_with_aggr_data(self, aggr_data: 'AggregatorData') -> bool:
-        # Because of certain gory details related to the legacy
-        # *aggregator data* format, the instance of `PayloadStorage`
-        # must already exist when the instance of `AggregatorData` is
-        # being unpickled. But once the `AggregatorData` instance is
-        # ready (unpickled or created from scratch), this method needs
-        # to be invoked -- in particular, to get the unpickled list of
-        # *payload handles* from that `AggregatorData` instance...
-        # TODO later: simplify the stuff once we can stop supporting the legacy format...
-
-        # Note: `self` and `aggr_data` always need to share
-        # the same *payload handles* list (the same object!).
-        if hasattr(aggr_data, 'payload_handles'):
-            assert not self._payload_handles
-            self._payload_handles = aggr_data.payload_handles
-            shall_shrink = True
-        else:
-            # Just handling the legacy *aggregator data* file format...
-            # Note: in this case, `self._payload_handles` was already
-            # populated (during unpickling the aggregator data file).
-            aggr_data.payload_handles = self._payload_handles
-            shall_shrink = False
-        return shall_shrink
-
-    def shrink_disk_space(self,
-                          new_payload_storage_writer: BinaryIO,
-                          aggr_data: 'AggregatorData') -> None:
-
-        # This method, if used, needs to be invoked *within*
-        # the `new_payload_storage_writer`'s *with* block...
-        # After that, *beyond* that *with* block, the method
-        # `reopen_payload_storage_file()` needs to be invoked
-        # (see: `AggregatorDataManager.maintain_state()`).
-
-        old_payload_storage_file = self._payload_storage_file
-        read = self._read_payload_bytes
-
-        assert self._payload_handles is aggr_data.payload_handles
-        old_payload_handle_list = self._payload_handles
-        old_payload_handle_list.reverse()
-
-        still_relevant_payload_handles = frozenset(
-            event.payload_handle
-            for sd in aggr_data.sources.values()
-                for event in itertools.chain(sd.groups.values(), sd.buffer.values()))
-
-        prev_old_offset = -1
-        prev_size = 1
-
-        new_payload_storage_writer.seek(0)
-        new_payload_handle_list = []
-        new_offset = 0
-
-        while True:
-            try:
-                payload_handle = old_payload_handle_list.pop()
-            except IndexError:
-                break
-
-            if payload_handle not in still_relevant_payload_handles:
-                continue
-
-            old_offset, size = payload_handle.offset, payload_handle.size
-
-            if not (old_offset >= (prev_old_offset + prev_size) > prev_old_offset):
+    def save_payload_bytes(self, payload_handle: PayloadHandle, payload_bytes: bytes) -> None:
+        # Note: this method is invoked in `PayloadHandle.__init__()`.
+        write_offset = self._writer.tell()
+        write_size = self._writer.write_raw(payload_bytes)
+        if (prev := self._prev_payload_handle) is not None:
+            if not (write_offset >= (prev.offset + prev.size) > prev.offset
+                    and len(payload_bytes) == write_size):
                 raise AggregatorStateIntegrityError(
-                    f'payload-storage-related data corruption or '
-                    f'desynchronization?! [{old_offset=}, '
-                    f'{prev_old_offset=}, {prev_size=}]',
+                    f'payload-storage-related data corruption '
+                    f'or desynchronization?! [{prev.offset=}, '
+                    f'{prev.size=}, {len(payload_bytes)=}, '
+                    f'{write_offset=}, {write_size=}]'
                 )
-            old_payload_storage_file.seek(old_offset)
-            payload_bytes = read(old_payload_storage_file, size)
-
-            new_payload_storage_writer.write(payload_bytes)
-            new_payload_handle_list.append(payload_handle)
-            payload_handle.offset = new_offset
-
-            prev_old_offset, prev_size = old_offset, size
-            new_offset += size
-
-        new_payload_storage_writer_pos = new_payload_storage_writer.tell()
-        if new_payload_storage_writer_pos != new_offset:
-            raise AggregatorStateIntegrityError(
-                f'payload-storage-related data corruption or '
-                f'desynchronization?! [{new_offset=}, '
-                f'{new_payload_storage_writer_pos=}]',
-            )
-
-        assert self._payload_handles is aggr_data.payload_handles is old_payload_handle_list
-        self._payload_handles = aggr_data.payload_handles = new_payload_handle_list
-
-    def reopen_payload_storage_file(self) -> None:
-        # This method needs to be invoked *after* `shrink_disk_space()`
-        # -- *beyond* the `new_payload_storage_writer`'s *with* block!
-        # (see: `AggregatorDataManager.maintain_state()`)
-        self._payload_storage_file.close()
-        self._payload_storage_file = self._payload_storage_path.open('r+b')
+        payload_handle.offset = write_offset
+        payload_handle.size = write_size
+        self._prev_payload_handle = payload_handle
 
     def load_payload_bytes(self, payload_handle: PayloadHandle) -> bytes:
         # Note: this method is invoked in `PayloadHandle.load()`.
-        self._payload_storage_file.seek(payload_handle.offset)
-        return self._read_payload_bytes(self._payload_storage_file, payload_handle.size)
-
-    def save_payload_bytes(self, payload_handle: PayloadHandle, payload_bytes: bytes) -> None:
-        # Note: this method is invoked in `PayloadHandle.__init__()`.
-        assert payload_bytes
-        payload_storage_file = self._payload_storage_file
-        payload_storage_file.seek(0, 2)  # (jump to the end of the file)
-        try:
-            size = payload_storage_file.write(payload_bytes)
-        except Exception as exc:
+        self._writer.flush_if_needed_for_reading(
+            read_upper_bound=(payload_handle.offset + payload_handle.size),
+        )
+        chunks, read_size = read_chunks(
+            self._writer,
+            payload_handle.offset,
+            payload_handle.size,
+        )
+        read_bytes = b''.join(chunks)
+        assert len(read_bytes) == read_size
+        if not payload_handle.are_payload_bytes_valid(read_bytes):
             raise AggregatorStateIntegrityError(
-                f'an exception occurred when writing '
-                f'to the payload storage file! '
-                f'[{make_exc_ascii_str(exc)}]'
-            ) from exc
-        offset = payload_storage_file.tell() - size
-        payload_handle_list = self._payload_handles
-        if payload_handle_list:
-            prev_offset = payload_handle_list[-1].offset
-            prev_size = payload_handle_list[-1].size
-            if not (offset >= (prev_offset + prev_size) > prev_offset):
-                raise AggregatorStateIntegrityError(
-                    f'payload-storage-related data corruption or '
-                    f'desynchronization?! [newest {offset=}, '
-                    f'{prev_offset=}, {prev_size=}]',
+                f'payload-storage-related data corruption '
+                f'or desynchronization?! [{payload_handle.offset=}, '
+                f'{payload_handle.size=}, {read_size=}, '
+                f'{read_bytes[:PAYLOAD_ID_BYTES_STOP]=}, '
+                f'{payload_handle.id_bytes=}]',
+            )
+        return read_bytes
+
+    def shrink_disk_space(self) -> None:
+        # Keep only the payloads still referenced by the aggregator (see
+        # `AggregatorData` and `SourceData`...), moving them towards the
+        # beginning of the storage file, and truncating its unused tail.
+        #
+        # Shrinking changes the storage in place and updates the handles
+        # in memory, but it does not save them. *Note* that if shrinking
+        # is interrupted or fails, some moves may already have completed.
+        # If shrinking returns normally or propagates an exception other
+        # than `AggregatorStateIntegrityError`, the storage and the
+        # in-memory payload handles (being part of the aggregator state)
+        # can still be assumed to match (assuming the storage was not
+        # modified or corrupted outside the aggregator's machinery).
+        #
+        # The higher-level state-saving machinery must save the matching
+        # state. If it cannot do so safely, it must discard and recreate
+        # the entire state (a separate *dirty* flag file should ensure
+        # that an interrupted run is handled that way on the next start).
+        #
+        # `AggregatorStateIntegrityError` means that corruption or
+        # desynchronization was detected, the writer reported an
+        # integrity problem, or shrink finalization failed in a way that
+        # may have left the state inconsistent. Then the higher-level
+        # code should not continue using that state; it needs to discard
+        # and recreate it, including also the payload storage (with its
+        # writer's data file and internal integrity flag).
+        #
+        # The writer tries to record and persist an integrity problem
+        # internally, but writing or syncing that information may fail
+        # (so that a later open might succeed even though the storage
+        # is corrupted or out of sync with the handles). Therefore, the
+        # higher-level code should not rely on that alone -- it needs to
+        # use also its own *dirty* flag mechanism and the aforementioned
+        # *discard and recreate* procedure.
+
+        with self._ensuring_shrink_procedure_finalization(self._writer) as writer:
+            writer.flush(fsync=True)
+            self._prev_payload_handle = None
+
+            partial = functools.partial
+            are_chunks_valid = self._get_chunks_validity_checking_func()
+
+            writer_fd_path = f"/proc/self/fd/{self._writer.fileno()}"
+            with open(writer_fd_path, 'rb') as reader:
+                reader_fd = reader.fileno()
+                os.posix_fadvise(reader_fd, 0, 0, os.POSIX_FADV_SEQUENTIAL)
+                file_old_size = os.stat(reader_fd).st_size
+
+                all_payload_handles = sorted(
+                    (
+                        aggr_group.payload_handle
+                        for sd in self._aggr_data.sources.values()
+                        for aggr_group in sd.iter_all_aggregation_groups()
+                    ),
+                    key=operator.attrgetter('offset'),
                 )
-        assert size > 0
-        payload_handle.offset = offset
-        payload_handle.size = size
-        payload_handle_list.append(payload_handle)
+
+                idle = True
+                prev_payload_handle = None
+                prev_old_offset = -1
+                prev_size = 1
+                new_offset = 0
+
+                for payload_handle in all_payload_handles:
+                    assert payload_handle is not prev_payload_handle
+
+                    old_offset, size = payload_handle.offset, payload_handle.size
+                    old_end = old_offset + size
+                    prev_old_end = prev_old_offset + prev_size
+                    assert old_offset >= new_offset >= 0
+                    assert prev_old_end >= 0
+                    assert size > 0
+
+                    if not (prev_old_offset < prev_old_end <= old_offset
+                            < old_end <= file_old_size):
+                        raise AggregatorStateIntegrityError(
+                            f'payload-storage-related data corruption '
+                            f'or desynchronization?! [{prev_old_offset=}, '
+                            f'{prev_size=}, {prev_old_end=}, {old_offset=}, '
+                            f'{size=}, {old_end=}, {file_old_size=}]',
+                        )
+
+                    if new_offset == old_offset:
+                        assert idle
+                    else:
+                        assert new_offset < old_offset
+                        if idle:
+                            writer.seek(new_offset)
+                            idle = False
+
+                        chunks, read_size = read_chunks(
+                            reader_fd,
+                            old_offset,
+                            size,
+                        )
+                        if read_size != size or not are_chunks_valid(
+                            payload_handle, chunks,
+                        ):
+                            read_bytes = b''.join(chunks)
+                            raise AggregatorStateIntegrityError(
+                                f'payload-storage-related data corruption '
+                                f'or desynchronization?! [{old_offset=}, '
+                                f'expected {size=}, {read_size=}, '
+                                f'{read_bytes[:PAYLOAD_ID_BYTES_STOP]=}, '
+                                f'{payload_handle.id_bytes=}]',
+                            )
+
+                        writer.write_chunks(
+                            chunks,
+                            flush_callbacks=(
+                                partial(setattr, payload_handle, 'offset', new_offset),
+                            ),
+                            rollback_callbacks=(
+                                partial(setattr, payload_handle, 'offset', old_offset),
+                            ),
+                        )
+
+                    prev_payload_handle = payload_handle
+                    prev_old_offset, prev_size = old_offset, size
+                    new_offset += size
+
+                if idle:
+                    writer.seek(new_offset)
+
+                final_writer_offset = writer.tell()
+                if final_writer_offset != new_offset:
+                    raise AggregatorStateIntegrityError(
+                        f'payload-storage-related data corruption '
+                        f'or desynchronization?! [{new_offset=}, '
+                        f'{final_writer_offset=}]',
+                    )
+                self._prev_payload_handle = prev_payload_handle
 
     def clear(self) -> None:
-        self._payload_storage_file.truncate(0)
-        self._payload_handles.clear()
+        self._prev_payload_handle = None
+        self._writer.truncate(0, seek_at_end=True, fsync=True)
 
     def close(self) -> None:
-        try:
-            cls = self.__class__
-            if cls._get_instance() is self:
-                cls._get_instance = staticmethod(lambda: None)   # noqa
-        finally:
-            self._payload_storage_file.close()
+        with self.ensuring_integrity_error_on_writer_corruption():
+            try:
+                try:
+                    self._writer.close()
+                finally:
+                    cls = self.__class__
+                    if cls._get_instance() is self:
+                        cls._get_instance = staticmethod(lambda: None)
+            finally:
+                self._prev_payload_handle = None
+
+    @contextlib.contextmanager
+    def ensuring_integrity_error_on_writer_corruption(
+        self,
+        *,
+        only_on_exc: bool = False,
+    ) -> Generator[None]:
+        return self._ensuring_integrity_error_on_writer_corruption_impl(
+            self._writer, only_on_exc,
+        )
 
     # * Private helpers:
 
-    @classmethod
-    def _read_payload_bytes(cls, payload_storage_file: BinaryIO, size: int) -> bytes:
-        assert size > 0
-        payload_bytes = payload_storage_file.read(size)
-        if len(payload_bytes) != size or not payload_bytes.startswith(cls._PAYLOAD_BYTES_PREFIXES):
-            raise AggregatorStateIntegrityError(
-                f'payload-storage-related data corruption or '
-                f'desynchronization?! [{payload_bytes[:1]=}, '
-                f'{len(payload_bytes)=}, expected {size=}]',
-            )
-        return payload_bytes
+    @staticmethod
+    def _get_chunks_validity_checking_func() -> (
+        Callable[[PayloadHandle, Sequence[bytes]], bool]
+    ):
+        payload_bytes_prefix = PAYLOAD_BYTES_PREFIX
+        payload_id_bytes_start = PAYLOAD_ID_BYTES_START
+        payload_id_bytes_stop = PAYLOAD_ID_BYTES_STOP
 
-    # * Tests-only interface (*not* a part of the public interface):
+        chain_from = itertools.chain.from_iterable
+        islice = itertools.islice
+
+        def are_chunks_valid(
+            payload_handle: PayloadHandle,
+            chunks: Sequence[bytes],
+        ) -> bool:
+            return bool(
+                chunks
+                and chunks[0].startswith(payload_bytes_prefix)
+                and payload_handle.id_bytes == bytes(
+                    islice(
+                        chain_from(chunks),
+                        payload_id_bytes_start,
+                        payload_id_bytes_stop,
+                    )
+                )
+            )
+
+        return are_chunks_valid
+
+    @classmethod
+    @contextlib.contextmanager
+    def _ensuring_shrink_procedure_finalization(
+        cls,
+        writer: HardenedBinaryWriter,
+    ) -> Generator[HardenedBinaryWriter]:
+        seen_exc = None
+        with contextlib.ExitStack() as ki_blocking_exit_stack:
+            try:
+                try:
+                    try:
+                        yield writer
+                    except BaseException as exc:
+                        seen_exc = exc
+                        writer.seek_at_end(fsync=True)
+                        raise
+                    else:
+                        writer.truncate(
+                            writer.tell(),
+                            seek_at_end=True,
+                            fsync=True,
+                        )
+                    finally:
+                        ki_blocking_exit_stack.enter_context(
+                            cls._temporarily_blocking_keyboard_interrupt()
+                        )
+                        ie = cls._get_integrity_error(writer)
+                        if ie is not None:
+                            seen_exc = ie
+                            raise seen_exc
+                except AggregatorStateIntegrityError as exc:
+                    seen_exc = exc
+                    if not writer.integrity_problem:
+                        writer.declare_integrity_problem(make_exc_ascii_str(exc))
+                    raise
+            except BaseException as exc:
+                if exc is seen_exc:
+                    raise
+                try:
+                    writer.declare_integrity_problem(
+                        make_exc_ascii_str(exc),
+                    )
+                finally:
+                    raise AggregatorStateIntegrityError(
+                        f'an exception occurred at an unfortunate moment '
+                        f'while finalizing the payload storage shrinking! '
+                        f'({make_exc_ascii_str(exc)})'
+                    )
+            finally:
+                del seen_exc  # (break the traceback-related reference cycle, if any))
+
+    @classmethod
+    def _ensuring_integrity_error_on_writer_corruption_impl(
+        cls,
+        writer: HardenedBinaryWriter,
+        only_on_exc: bool = False,
+    ) -> Generator[None]:
+        seen_exc = None
+        with contextlib.ExitStack() as ki_blocking_exit_stack:
+            try:
+                try:
+                    yield
+                except BaseException as exc:
+                    if only_on_exc:
+                        ki_blocking_exit_stack.enter_context(
+                            cls._temporarily_blocking_keyboard_interrupt()
+                        )
+                        ie = cls._get_integrity_error(writer)
+                        if ie is not None:
+                            seen_exc = ie
+                            raise seen_exc
+                    seen_exc = exc
+                    raise
+                finally:
+                    if not only_on_exc:
+                        ki_blocking_exit_stack.enter_context(
+                            cls._temporarily_blocking_keyboard_interrupt()
+                        )
+                        ie = cls._get_integrity_error(writer)
+                        if ie is not None:
+                            seen_exc = ie
+                            raise seen_exc
+            except BaseException as exc:
+                if exc is seen_exc:
+                    raise
+                raise AggregatorStateIntegrityError(
+                    f'an exception occurred at an unfortunate moment '
+                    f'while checking payload storage integrity status! '
+                    f'({make_exc_ascii_str(exc)})'
+                )
+            finally:
+                del seen_exc  # (break the traceback-related reference cycle, if any))
+
+    @staticmethod
+    @contextlib.contextmanager
+    def _temporarily_blocking_keyboard_interrupt() -> Generator[None]:
+        orig_sigint_handler = signal.getsignal(signal.SIGINT)
+        try:
+            orig_sigint_handler = signal.signal(signal.SIGINT, signal.SIG_IGN)
+            yield
+        finally:
+            signal.signal(signal.SIGINT, orig_sigint_handler)
+
+    @staticmethod
+    def _get_integrity_error(
+        writer: HardenedBinaryWriter,
+    ) -> AggregatorStateIntegrityError | None:
+        if info := writer.integrity_problem_info:
+            return AggregatorStateIntegrityError(
+                f"a payload storage integrity problem "
+                f"detected! (writer's details: {info})"
+            )
+        return None
+
+    # * Tests-only helper (*not* part of the public interface):
 
     @classmethod
     def _make_for_tests(cls, path=None, aggr_data=None) -> Self:
@@ -370,107 +602,127 @@ class PayloadStorage:
         else:
             tmp_dir = None
 
-        instance = cls(path)
-        if aggr_data is not None:
-            instance.associate_with_aggr_data(aggr_data)
+        instance = cls(path, aggr_data, existing=False)  # type: ignore
         if tmp_dir is not None:
             # (keep this `TemporaryDirectory` object alive, preventing
             # it from removing the temporary directory prematurely)
-            instance.__tmp_dir = tmp_dir
+            instance.__tmp_dir = tmp_dir  # type: ignore
         return instance
 
 
-class HiFreqEventData:
+class AggregationGroup:
 
     r"""
-    `HiFreqEventData` is a helper data class.
+    `AggregationGroup` is a helper data class.
 
-    Its instances represent particular aggregated events (aka, *event
-    groups*) -- during the aggregation process (see, especially, the
-    `SourceData.process_event()` method et consortes...). Huge numbers
-    of `HiFreqEventData` instances need to be kept in memory, so an
-    effort has been made to reduce their memory consumption as much as
-    possible (see the implementation...).
-
-    The following example demonstrates the operations the
-    `HiFreqEventData`'s public interface exposes:
+    Its instances represent particular *aggregation groups* during the
+    aggregation process. Huge numbers of `AggregationGroup` instances
+    need to be kept in memory; an effort has been made to reduce their
+    memory consumption as much as possible (see the implementation...).
 
     >>> payload_storage = PayloadStorage._make_for_tests()  # (needs to exist)
     >>> payload = {
+    ...     'id': 'd41d8cd98f00b204e9800998ecf8427b',
     ...     'time': '2023-03-04 05:06:07',
-    ...     'address': [{'ip': '10.20.30.40'}, {'ip': '10.20.123.124', 'cc': 'PL', 'asn': 54321}],
+    ...     'address': [
+    ...         {'ip': '10.20.30.40'},
+    ...         {'ip': '10.20.123.124', 'cc': 'PL', 'asn': 54321},
+    ...     ],
     ...     'name': 'Ala ma kota',
     ...     '_group': 'Ala ma kota_10.20.30.40',
     ... }
-    >>> event = HiFreqEventData(payload)
-    >>> event.first
+    >>> aggr_group = AggregationGroup(payload)
+
+    ***
+
+    These non-public attributes are intended to be used only internally and
+    by `_AggregationGroupSortableWrapper`/`_AggregationGroupsCollection`:
+
+    >>> aggr_group._group_key
+    'Ala ma kota_10.20.30.40'
+    >>> aggr_group._first_ts
+    1677906367.0
+    >>> aggr_group._until_ts
+    1677906367.0
+    >>> isinstance(aggr_group._payload_handle, PayloadHandle)
+    True
+
+    >>> aggr_group._until_ts = 1677996407.0
+    >>> aggr_group._until_ts
+    1677996407.0
+
+    ***
+
+    Here we examine a property intended to be used only by the
+    `PayloadStorage`'s stuff:
+
+    >>> isinstance(aggr_group.payload_handle, PayloadHandle)
+    True
+
+    ***
+
+    And below we demonstrate the operations exposed by the
+    `AggregationGroup` instances' public interface:
+
+    >>> aggr_group.first
     datetime.datetime(2023, 3, 4, 5, 6, 7)
-    >>> event.until
-    datetime.datetime(2023, 3, 4, 5, 6, 7)
-    >>> event.until = datetime.datetime(2023, 3, 5, 6, 6, 47)
-    >>> event.until
+    >>> aggr_group.until
     datetime.datetime(2023, 3, 5, 6, 6, 47)
-    >>> event.count
+    >>> aggr_group.count
     1
-    >>> event.count = 123
-    >>> event.count
+    >>> aggr_group.count += 1
+    >>> aggr_group.count
+    2
+    >>> aggr_group.count = 123
+    >>> aggr_group.count
     123
     >>> expected_dict = {
+    ...     'id': 'd41d8cd98f00b204e9800998ecf8427b',
     ...     'time': '2023-03-04 05:06:07',
-    ...     'address': [{'ip': '10.20.30.40'}, {'ip': '10.20.123.124', 'cc': 'PL', 'asn': 54321}],
+    ...     'address': [
+    ...         {'ip': '10.20.30.40'},
+    ...         {'ip': '10.20.123.124', 'cc': 'PL', 'asn': 54321},
+    ...     ],
     ...     'name': 'Ala ma kota',
     ...     '_group': 'Ala ma kota_10.20.30.40',
     ...     '_first_time':  '2023-03-04 05:06:07',
     ...     'count': 123,
     ...     'until': '2023-03-05 06:06:47',
     ... }
-    >>> event.to_dict() == expected_dict
+    >>> aggr_group.as_suppressed_event() == expected_dict
     True
 
-    Below, we check pickling and unpickling:
+    Finally, let's check pickling and unpickling:
 
-    >>> event_pickled = pickle.dumps(event)
-    >>> event_unpickled = pickle.loads(event_pickled)
-    >>> event_unpickled.first
+    >>> pickled = pickle.dumps(aggr_group)
+    >>> aggr_group_unpickled = pickle.loads(pickled)
+    >>> aggr_group_unpickled.first
     datetime.datetime(2023, 3, 4, 5, 6, 7)
-    >>> event_unpickled.until
+    >>> aggr_group_unpickled.until
     datetime.datetime(2023, 3, 5, 6, 6, 47)
-    >>> event_unpickled.count
+    >>> aggr_group_unpickled.count
     123
-    >>> event_unpickled.to_dict() == expected_dict
-    True
-    >>> event_unpickled._initial_payload == payload
+    >>> aggr_group_unpickled.as_suppressed_event() == expected_dict
     True
 
     ***
 
-    Below, we examine a property intended to be used only by the
-    `PayloadStorage`'s stuff (and, therefore, *not* being a part
-    of the public interface):
-
-    >>> isinstance(event.payload_handle, PayloadHandle)
-    True
-
-    ***
-
-    Below, we check a semi-private operation (intended to be used only
-    in tests, *not* being a part of the public interface):
-
-    >>> event._initial_payload == payload
-    True
-
-    ***
+    And, before the end of this session, we need to clean up the entire
+    storage, so as not to interfere with further testing (if any):
 
     >>> payload_storage.close()
     """
 
-    __slots__ = ('_first_ts', '_until_ts', '_payload_handle', 'count')
+    __slots__ = (
+        '_group_key', '_first_ts', '_until_ts', '_payload_handle', 'count',
+    )
 
+    _group_key: str
     _first_ts: float
     _until_ts: float
     _payload_handle: PayloadHandle
 
-    # * Interface for `PayloadStorage` only:
+    # * Interface for the `PayloadStorage` class:
 
     @property
     def payload_handle(self) -> PayloadHandle:
@@ -480,7 +732,8 @@ class HiFreqEventData:
 
     count: int
 
-    def __init__(self, payload: dict):
+    def __init__(self, payload: dict[str, Any]):
+        self._group_key = payload['_group']
         # Note: keeping `float` and `bytes` objects, rather that
         # `datetime` and `dict` objects, lets us save a significant
         # amount of memory. Even more is saved thanks to saving the
@@ -488,47 +741,49 @@ class HiFreqEventData:
         first_timestamp = self._timestamp_from_iso_formatted_dt(payload['time'])
         self._first_ts = first_timestamp
         self._until_ts = first_timestamp
-        self._payload_handle = PayloadHandle.from_payload(payload)
+        self._payload_handle = PayloadHandle(payload)
         self.count = 1  # XXX: see ticket #6243
 
     @property
-    def first(self, *,
+    def first(self, *,  # noqa
               # (param below: just a micro-optimization hack...)
-              __dt_from_timestamp=datetime.datetime.utcfromtimestamp) -> datetime.datetime:
+              __dt_from_timestamp=dt.datetime.utcfromtimestamp) -> dt.datetime:
         return __dt_from_timestamp(self._first_ts)
 
     @property
-    def until(self, *,
+    def until(self, *,  # noqa
               # (param below: just a micro-optimization hack...)
-              __dt_from_timestamp=datetime.datetime.utcfromtimestamp) -> datetime.datetime:
+              __dt_from_timestamp=dt.datetime.utcfromtimestamp) -> dt.datetime:
         return __dt_from_timestamp(self._until_ts)
 
-    @until.setter
-    def until(self, until_dt: datetime.datetime, *,
-              # (param below: just a micro-optimization hack...)
-              __timestamp_from_dt=timestamp_from_datetime) -> None:
-        self._until_ts = __timestamp_from_dt(until_dt)
-
-    def to_dict(self, *,
-                # (param below: just a micro-optimization hack...)
-                __str=datetime.datetime.__str__) -> dict:
+    def as_suppressed_event(self, *,
+                            # (param below: just a micro-optimization hack...)
+                            __str=dt.datetime.__str__) -> dict[str, Any]:
         result = self._payload_handle.load()
         result['count'] = self.count
-        result['until'] = __str(self.until)                             # noqa
-        result['_first_time'] = __str(self.first)                       # noqa
+        result['until'] = __str(self.until)
+        result['_first_time'] = __str(self.first)
         return result
 
     # * Pickle hooks:
 
-    def __getstate__(self) -> tuple:
-        return self._first_ts, self._until_ts, self._payload_handle, self.count
+    _StateTuple = tuple[str, float, float, PayloadHandle, int]
 
-    def __setstate__(self, state: tuple) -> None:
-        self._first_ts, self._until_ts, payload_handle, self.count = state
-        if isinstance(payload_handle, bytes):
-            # The legacy *aggregator data* file format: with payload bytes.
-            payload_handle = PayloadHandle.from_payload_bytes(payload_handle)
-        self._payload_handle = payload_handle
+    def __getstate__(self) -> _StateTuple:
+        return (
+            self._group_key,
+            self._first_ts,
+            self._until_ts,
+            self._payload_handle,
+            self.count,
+        )
+
+    def __setstate__(self, state: _StateTuple) -> None:
+        (self._group_key,
+         self._first_ts,
+         self._until_ts,
+         self._payload_handle,
+         self.count) = state
 
     # * Private helpers:
 
@@ -540,307 +795,629 @@ class HiFreqEventData:
                                          ) -> float:
         return __timestamp_from_dt(__parse_iso_formatted_dt(iso_formatted_dt))
 
-    # * Tests-only interface (*not* a part of the public interface):
 
-    @property
-    def _initial_payload(self) -> dict:
-        return self._payload_handle.load()
+class _AggregationGroupSortableWrapper:
+
+    __slots__ = 'aggr_group'
+
+    def __init__(self, aggr_group: AggregationGroup):
+        self.aggr_group: AggregationGroup = aggr_group
+
+    def __repr__(self) -> str:
+        return f'{self.__class__.__qualname__}({self.aggr_group})'
+
+    def __eq__(self, other: object, /) -> bool:
+        if isinstance(other, (float, int)):
+            return self.aggr_group._first_ts == other
+        try:
+            return self.aggr_group._first_ts == other.aggr_group._first_ts  # type: ignore
+        except (AttributeError, TypeError):
+            return False
+
+    def __lt__(self, other: float | _AggregationGroupSortableWrapper, /) -> bool:
+        if isinstance(other, (float, int)):
+            return self.aggr_group._first_ts < other
+        return self.aggr_group._first_ts < other.aggr_group._first_ts
+
+    def __le__(self, other: float | _AggregationGroupSortableWrapper, /) -> bool:
+        if isinstance(other, (float, int)):
+            return self.aggr_group._first_ts <= other
+        return self.aggr_group._first_ts <= other.aggr_group._first_ts
+
+    def __gt__(self, other: float | _AggregationGroupSortableWrapper, /) -> bool:
+        if isinstance(other, (float, int)):
+            return self.aggr_group._first_ts > other
+        return self.aggr_group._first_ts > other.aggr_group._first_ts
+
+    def __ge__(self, other: float | _AggregationGroupSortableWrapper, /) -> bool:
+        if isinstance(other, (float, int)):
+            return self.aggr_group._first_ts >= other
+        return self.aggr_group._first_ts >= other.aggr_group._first_ts
+
+
+class _AggregationGroupsCollection:
+
+    def __init__(self, source: str):
+        self._source = source
+        self._groups = SortedSet(key=operator.attrgetter('_first_ts'))
+        self._index = {}
+
+    def __repr__(self) -> str:
+        return (
+            f'<{self.__class__.__qualname__} (for source '
+            f'{self._source!a}) of length {len(self)}>'
+        )
+
+    _source: Final[str]
+    _groups: Final[SortedSet]
+    _index: Final[dict[str, list[_AggregationGroupSortableWrapper]]]
+    # ^ Note regarding the `_index` type: it would be much more convenient
+    #   to implement the stuff using `dict[str, SortedSet[AggregationGroup]]`
+    #   -- but that would incur non-negligible memory overhead.
+
+    def __len__(self) -> int:
+        return len(self._groups)
+
+    def __iter__(self) -> Iterator[AggregationGroup]:
+        return iter(self._groups)
+
+    def add_or_update(
+        self,
+        recv_event: dict[str, Any],
+        *,
+        aggregation_period: dt.timedelta,
+        min_tolerated_creation_time: dt.datetime,
+    ) -> bool:
+        group_key: str = recv_event['_group']
+        recv_event_time: float = (
+            AggregationGroup._timestamp_from_iso_formatted_dt(recv_event['time'])
+        )
+        if self._find_and_update_existing_aggr_group(
+            group_key,
+            recv_event_time,
+            aggr_period=aggregation_period.total_seconds(),
+        ):
+            LOGGER.debug(
+                'Event updates an existing aggregation '
+                'group (source: %a, group key: %a)',
+                self._source, group_key,
+            )
+            return False   # Do *not* publish the received event.
+
+        min_creation_time = timestamp_from_datetime(min_tolerated_creation_time)
+        if recv_event_time >= min_creation_time:
+            # Either no aggregation groups have been found for this key
+            # or some have been found, but the received event does not
+            # fit any of them; so let's create a new aggregation group.
+            self._add_new(group_key, recv_event)
+            LOGGER.debug(
+                'Event initializes a new aggregation '
+                'group (source: %a, group key: %a)',
+                self._source, group_key,
+            )
+            return True   # Publish the received event.
+
+        LOGGER.error(
+            'Event out of order, *not* within the time tolerance '
+            'range, and fitting none of the current aggregation '
+            'groups... Rejecting! (source: %a, group key: %a)',
+            self._source, group_key,
+        )
+        raise n6QueueProcessingException('Event too old')
+
+    @contextlib.contextmanager
+    def safely_draining(self) -> Generator[Generator[AggregationGroup]]:
+        cmd_stop = object()
+        generator = self._draining_generator_impl(cmd_stop)
+        with _throwing_and_closing(generator):
+            none = next(generator)
+            assert none is None
+            try:
+                yield cast(Generator[AggregationGroup], generator)
+            except GeneratorExit:
+                # Got a `GeneratorExit` exception from outside (presumably,
+                # the end of a batch has been reached *without an error*)
+                # => we want to stop the collection-draining generator
+                # *with* the removal of the recently yielded aggregation
+                # group; and then re-raise the `GeneratorExit` exception.
+                try:
+                    generator.send(cmd_stop)  # type: ignore
+                except StopIteration:
+                    pass
+                else:
+                    raise AssertionError(f'{generator=!a} did not stop')
+                raise
+
+    def _find_and_update_existing_aggr_group(
+        self,
+        group_key: str,
+        recv_event_time: float,
+        aggr_period: float,
+    ) -> bool:
+        subindex = self._index.get(group_key)
+        if subindex is None:
+            return False
+
+        if aggr_group := self._find_matching_aggr_group_in_subindex(
+            subindex,
+            recv_event_time,
+            aggr_period,
+        ):
+            # The received event fits an existing aggregation group, so
+            # just update the latter (*no rollback* is attempted in the
+            # case of an exception that could occur at some point during
+            # updating, as the harmfulness of a resulting inconsistency
+            # would be negligible).
+            aggr_group.count += 1
+            if aggr_group._until_ts < recv_event_time:
+                aggr_group._until_ts = recv_event_time
+            return True
+        return False
+
+    def _find_matching_aggr_group_in_subindex(
+        self,
+        subindex: Sequence[_AggregationGroupSortableWrapper],
+        recv_event_time: float,
+        aggr_period: float,
+    ) -> AggregationGroup | None:
+        idx = bisect_right(subindex, recv_event_time) - 1
+        if idx >= 0:
+            wrapper = subindex[idx]
+            if recv_event_time < wrapper.aggr_group._first_ts + aggr_period:
+                return wrapper.aggr_group
+        return None
+
+    def _add_new(self, group_key: str, recv_event: dict[str, Any]) -> None:
+        new_aggr_group = AggregationGroup(payload=recv_event)
+        wrapper = _AggregationGroupSortableWrapper(new_aggr_group)
+        index = self._index
+        subindex = index.get(group_key)
+        rolled_back = False
+        try:
+            try:
+                self._groups.add(new_aggr_group)
+                if subindex is None:
+                    index[group_key] = [wrapper]
+                else:
+                    insort_right(subindex, wrapper)
+            except:
+                # Roll back the addition of the aggregation group.
+                if subindex is None:
+                    index.pop(group_key, None)
+                else:
+                    index[group_key] = [
+                        wr for wr in subindex if wr is not wrapper
+                    ]
+                self._groups.discard(new_aggr_group)
+                rolled_back = True
+                raise
+        except BaseException as exc:
+            if rolled_back:
+                raise
+            raise AggregatorStateIntegrityError(
+                f'failed to cleanly roll back the '
+                f'addition of an aggregation group '
+                f'({make_exc_ascii_str(exc)})'
+            ) from exc
+
+    def _draining_generator_impl(
+        self,
+        cmd_stop: object,
+    ) -> Generator[AggregationGroup | None, object | None]:
+        groups = self._groups
+
+        cmd = yield None
+        while cmd is not cmd_stop:
+            try:
+                aggr_group = groups[0]
+            except IndexError:
+                return
+
+            cmd = yield aggr_group
+            self._discard(aggr_group)
+
+    def _discard(self, aggr_group: AggregationGroup) -> None:
+        group_key = aggr_group._group_key
+        index = self._index
+        subindex = self._index.get(group_key)
+        idx = wrapper = rollback_len = None
+        if subindex is not None:
+            idx = self._find_wrapper_idx_in_subindex(subindex, aggr_group)
+            if idx is not None:
+                wrapper = subindex[idx]
+                rollback_len = len(subindex)
+        rolled_back = False
+        try:
+            try:
+                if idx is not None:
+                    del subindex[idx]
+                if not subindex:
+                    index.pop(group_key, None)
+                self._groups.discard(aggr_group)
+            except:
+                # Roll back the discard of the aggregation group.
+                self._groups.add(aggr_group)
+                if idx is not None:
+                    assert (
+                        subindex is not None
+                        and wrapper is not None
+                        and rollback_len is not None
+                    )
+                    if len(subindex) < rollback_len:
+                        subindex.insert(idx, wrapper)
+                        index.setdefault(group_key, subindex)
+                    assert index.get(group_key) is subindex
+                    assert len(subindex) == rollback_len
+                rolled_back = True
+                raise
+        except BaseException as exc:
+            if rolled_back:
+                raise
+            raise AggregatorStateIntegrityError(
+                f'failed to cleanly roll back the '
+                f'discard of an aggregation group '
+                f'({make_exc_ascii_str(exc)})'
+            ) from exc
+
+    def _find_wrapper_idx_in_subindex(
+        self,
+        subindex: Sequence[_AggregationGroupSortableWrapper],
+        aggr_group: AggregationGroup,
+    ) -> int | None:
+        aggr_group_time = aggr_group._first_ts
+        start_idx = bisect_right(subindex, aggr_group_time) - 1
+        if start_idx >= 0:
+            for idx, wrapper in enumerate(
+                itertools.islice(subindex, start_idx, None),
+                start=start_idx,
+            ):
+                if aggr_group is wrapper.aggr_group:
+                    return idx
+                if aggr_group_time != wrapper.aggr_group._first_ts:
+                    break
+        return None
 
 
 class SourceData:
 
-    def __init__(self, time_tolerance):
-        self.time = None  # current time tracked for source (based on event time)
-        self.last_active = None  # real-time-based, used to trigger inactive source cleanup
-        self.groups = collections.OrderedDict()  # groups aggregated for the source
-        self.buffer = collections.OrderedDict()  # keeps events until `time_tolerance` passes
-        self.time_tolerance = time_tolerance
+    def __init__(self, source: str):
+        # Note: only these instance attributes are to be pickled
+        # (unlike those created via `@functools.cached_property`).
+        self.source = source
+        self._aggregation_groups = _AggregationGroupsCollection(source)
+        self._tracked_time = None
+        self._last_active = None
 
-    def update_time(self, data_time):
-        if data_time > self.time:
-            self.time = data_time
-        self.last_active = datetime.datetime.utcnow()
+    __repr__ = attr_repr('source')
 
-    def process_event(self, data):
-        data_time = parse_iso_datetime_to_utc(data['time'])
-        group = data['_group']
-        event = self.groups.get(group)
-        if self.time is None:
-            self.time = data_time
-        if data_time + self.time_tolerance < self.time:
-            if event is None or event.first > data_time:
-                LOGGER.error('Event out of order. Ignoring. Data: %s', data)
-                raise n6QueueProcessingException('Event out of order.')
-            else:
-                LOGGER.info('Event out of order, but not older than group\'s first event, '
-                            'so it will be added to existing aggregate group. Data: %s', data)
-                event.until = max(event.until, data_time)
-                event.count += 1  # XXX: see ticket #6243
-                return False
+    source: Final[str]
+    _aggregation_groups: Final[_AggregationGroupsCollection]
+    _tracked_time: dt.datetime | None   # Current *event time* tracked for the source
+    _last_active: dt.datetime | None    # *Real-time*-based, for inactivity detection
 
-        if event is None:
-            if data_time < self.time:
-                # unordered event, self.buffer may contain suppressed event
-                LOGGER.debug("Unordered event of the '%s' group, '%s' source within time "
-                             "tolerance. Check and update buffer.", group, data['source'])
-                buffered_event = self.buffer.get(group)
-                if buffered_event is not None:
-                    buffered_event.count += 1  # XXX: see ticket #6243
-                    self.buffer[group] = buffered_event
-                    return False
-            # Event not seen before - add new event to group
-            LOGGER.debug("A new group '%s' for '%s' source began to be aggregated, "
-                         "first event is being generated.", group, data['source'])
-            self.groups[group] = HiFreqEventData(data)  # XXX: see ticket #6243
-            self.update_time(data_time)
-            return True
+    @functools.cached_property
+    def _aggregation_period(self) -> dt.timedelta:
+        # *Event-time*-referring aggregation period.
+        config = aggregator_config_cv.get()
+        value = config['aggregation_period_per_source'].get(self.source)
+        if value is None:
+            value = config['aggregation_period']
+        return value
 
-        event_until = event.until
+    @functools.cached_property
+    def _time_tolerance(self) -> dt.timedelta:
+        # *Event-time*-referring time tolerance for old events.
+        config = aggregator_config_cv.get()
+        value = config['time_tolerance_per_source'].get(self.source)
+        if value is None:
+            value = config['time_tolerance']
+        return value
 
-        if (data_time > event_until + AGGREGATE_WAIT
-              or data_time.date() > self.time.date()):
-            LOGGER.debug("A suppressed event is generated for the '%s' group of "
-                         "'%s' source due to passing of %s hours between events.",
-                         group, data['source'], AGGREGATE_WAIT)
-            # 24 hour aggregation or AGGREGATE_WAIT time passed between events in group
-            self.groups[group] = HiFreqEventData(data)  # XXX: see ticket #6243
-            self.groups.move_to_end(group)
-            self.buffer[group] = event
-            self.update_time(data_time)
-            return True
+    @functools.cached_property
+    def _max_source_held_groups(self) -> int:
+        # *Event-time*-referring aggregation period.
+        config = aggregator_config_cv.get()
+        if value := config['max_source_held_groups']:
+            return value
+        return sys.maxsize
 
-        # Event for existing group and still aggregating
-        LOGGER.debug("Event is being aggregated in the '%s' group of the '%s' source.",
-                     group, data['source'])
-        event.count += 1  # XXX: see ticket #6243
-        if data_time > event_until:
-            event.until = data_time
-        self.groups.move_to_end(group)
-        self.update_time(data_time)
-        return False
+    def __getstate__(self) -> tuple[
+        str,
+        _AggregationGroupsCollection,
+        dt.datetime | None,
+        dt.datetime | None,
+    ]:
+        return (
+            self.source,
+            self._aggregation_groups,
+            self._tracked_time,
+            self._last_active,
+        )
 
-    def generate_suppressed_events(self):
-        cutoff_time = self.time - AGGREGATE_WAIT
-        cutoff_check_complete = False
-        for_cleanup = []
-        for k, v in self.groups.items():
-            v_until = v.until
-            if cutoff_check_complete or v_until >= cutoff_time:
-                cutoff_check_complete = True
-                if v_until.date() == self.time.date():
+    def __setstate__(self, state: tuple[
+        str,
+        _AggregationGroupsCollection,
+        dt.datetime | None,
+        dt.datetime | None,
+    ]) -> None:
+        (self.source,                # type: ignore
+         self._aggregation_groups,   # type: ignore
+         self._tracked_time,
+         self._last_active) = state
+
+    def iter_all_aggregation_groups(self) -> Iterator[AggregationGroup]:
+        return iter(self._aggregation_groups)
+
+    def get_inactivity_deadline(self) -> dt.datetime:
+        if self._last_active is None:
+            return dt.datetime.max  # No relevant activity yet
+        return self._last_active + SOURCE_INACTIVITY_TIMEOUT
+
+    def process_event(self, recv_event: dict[str, Any]) -> bool:
+        recv_event_time: dt.datetime = parse_iso_datetime_to_utc(recv_event['time'])
+        if self._tracked_time is None:
+            self._tracked_time = recv_event_time
+        assert self._tracked_time is not None
+        assert recv_event['source'] == self.source
+
+        new: bool = self._aggregation_groups.add_or_update(
+            recv_event,
+            aggregation_period=self._aggregation_period,
+            min_tolerated_creation_time=(self._tracked_time - self._time_tolerance),
+        )
+        if self._tracked_time < recv_event_time:
+            self._tracked_time = recv_event_time
+        return new
+
+    def generate_suppressed_events(self) -> Generator[dict[str, Any] | None]:
+        self._last_active = dt.datetime.utcnow()
+        if self._tracked_time is None:
+            return  # No event received yet
+
+        # Values that remain constant throughout instance's lifetime:
+        max_aggr_period = self._aggregation_period + self._time_tolerance
+        max_source_held_groups = self._max_source_held_groups
+
+        # *Note*: below, any relevant instance state that could change
+        # between the `yield` statements (even if only theoretically) is
+        # read afresh when needed, not using local-variable-kept values.
+        with self._aggregation_groups.safely_draining() as aggr_groups_drain:
+            for aggr_group in aggr_groups_drain:
+                if aggr_group.first >= self._tracked_time - max_aggr_period and (
+                    len(self._aggregation_groups) <= max_source_held_groups
+                ):
                     break
-            for_cleanup.append(k)
-            self.buffer[k] = v
-        for k in for_cleanup:
-            del self.groups[k]
-        return self._generate_suppressed_events_from_buffer()
+                yield (
+                    aggr_group.as_suppressed_event() if aggr_group.count > 1
+                    else None
+                )
 
-    def _generate_suppressed_events_from_buffer(self):
-        cutoff_time = self.time - self.time_tolerance
-        for_cleanup = []
-        for k, v in self.buffer.items():
-            if v.until >= cutoff_time:
-                break
-            for_cleanup.append(k)
-            # XXX: see ticket #6243 (check whether here is OK or also will need to be changed)
-            yield 'suppressed', v.to_dict() if v.count > 1 else None
-        for k in for_cleanup:
-            del self.buffer[k]
+    def generate_suppressed_events_after_inactive(self) -> Generator[dict[str, Any] | None]:
+        with self._aggregation_groups.safely_draining() as aggr_groups_drain:
+            for aggr_group in aggr_groups_drain:
+                yield (
+                    aggr_group.as_suppressed_event() if aggr_group.count > 1
+                    else None
+                )
 
-    def generate_suppressed_events_after_inactive(self):
-        for v in self.buffer.values():
-            # XXX: see ticket #6243 (check whether here is OK or also will need to be changed)
-            yield 'suppressed', v.to_dict() if v.count > 1 else None
-        for v in self.groups.values():
-            # XXX: see ticket #6243 (check whether here is OK or also will need to be changed)
-            yield 'suppressed', v.to_dict() if v.count > 1 else None
-        self.groups.clear()
-        self.buffer.clear()
-        self.last_active = datetime.datetime.utcnow()
-
-    __repr__ = attr_repr('groups', 'buffer')
+        self._last_active = dt.datetime.utcnow()
+        if not self._aggregation_groups:
+            self._tracked_time = None
 
 
 class AggregatorData:
 
     def __init__(self):
-        # These data attributes are to be pickled:
-        self.sources = {}
-        self.payload_handles = []  # <- Shared with the `PayloadStorage` instance.
+        # All instance attributes are to be pickled.
+        self.sources: dict[str, SourceData] = {}
+        self.dispensable_payloads_count = 0
+        # (the following dict is used just as a kind of ordered set)
+        self.waiting_for_publication: dict[str, None] = {}
 
-    def get_or_create_sourcedata(self,
-                                 event,
-                                 time_tolerance):
-        source = event['source']
+    @classmethod
+    def unpickle(cls, file: IO[bytes]) -> Self:
+        inst = pickle.load(file)
+        if not isinstance(inst, cls):
+            raise TypeError(
+                f'the unpickled object is not an instance of {cls.__qualname__}'
+            )
+        return inst
+
+    def get_or_create_sourcedata(self, source):
         sd = self.sources.get(source)
         if sd is None:
-            sd = SourceData(time_tolerance)
-            self.sources[source] = sd
+            sd = self.sources[source] = SourceData(source)
         return sd
-
-    def get_sourcedata(self, event):
-        # event['source'] exists because it was created in
-        # `Aggregator.process_event()` where `process_new_message(data)`
-        # is run before `generate_suppressed_events_for_source(data)`.
-        return self.sources[event['source']]
 
     __repr__ = attr_repr('sources')
 
 
 class AggregatorDataManager:
 
-    def __init__(self,
-                 dbpath,
-                 time_tolerance,
-                 time_tolerance_per_source):
-
+    def __init__(self, dbpath: AnyPath, events_per_batch: int):
+        self.aggr_data: AggregatorData | None = None
         self.aggr_data_fac = FileAccessor(dbpath)
-        self.payload_storage_fac = FileAccessor(
-            self.aggr_data_fac.path.with_suffix('.payload-storage'),
+        self.payload_storage: PayloadStorage | None = None
+        self.payload_storage_path = (
+            self.aggr_data_fac.path.with_suffix('.payload-storage')
         )
-        self.aggr_data = None
-        self.payload_storage = None
+        self._events_per_batch = events_per_batch
 
-        self.time_tolerance = time_tolerance
-        self.time_tolerance_per_source = time_tolerance_per_source
-
-        shall_shrink = self.restore_state()
-        self.maintain_state(shall_shrink)
+        dirty = None
+        try:
+            dirty = self.dirty = FilesystemExclusiveFlag(
+                self.aggr_data_fac.path.with_suffix('.dirty-flag'),
+                state_on_creation=True,
+                fallback_state=True,
+            )
+            if dirty:
+                LOGGER.error(
+                    'Found dirty flag set, which means that the aggregator '
+                    'state might be corrupted. Because of that, it will be '
+                    'completely discarded now!'
+                )
+                self._discard_entire_state()
+                dirty.unset()
+            self.restore_state()
+        except:
+            try:
+                if self.payload_storage is not None:
+                    self.payload_storage.close()
+            finally:
+                if dirty is not None:
+                    dirty.close()
+            raise
 
     @AggregatorStateIntegrityError.causing_fatal_exit()
     def restore_state(self):
         assert self.aggr_data is None
         assert self.payload_storage is None
-
-        # TODO later: make the creation of the `PayloadStorage` instance be done
-        #             *after* unpickling/creating the `AggregatorData` instance,
-        #             and merge `PayloadStorage.associate_with_aggr_data()` into
-        #             `PayloadStorage.__init__()` + get rid of `shall_shrink`!
-        #             (once we can stop supporting the legacy format...)
-        self.payload_storage = PayloadStorage(self.payload_storage_fac.path)
         try:
-            with self.aggr_data_fac.binary_reader() as aggr_data_reader:
-                self.aggr_data = pickle.load(aggr_data_reader)
-        except FileNotFoundError as exc:
-            LOGGER.warning(
-                'The aggregator data file does not exist (%s). '
-                'Initializing a new empty state...',
-                make_exc_ascii_str(exc))
-            self.aggr_data = AggregatorData()
-            shall_shrink = self.payload_storage.associate_with_aggr_data(self.aggr_data)
-            self.payload_storage.clear()
-        except BaseException as exc:
-            with contextlib.suppress(Exception):
-                LOGGER.error(
-                    'Failed to restore the aggregator state from %a '
-                    '(%s). Depending on the problem, you may need '
-                    'to deal with it manually!',
-                    str(self.aggr_data_fac.path),
-                    make_exc_ascii_str(exc))
-            raise
-        else:
-            LOGGER.info(
-                'Restored the aggregator state from %a.',
-                str(self.aggr_data_fac.path),
-            )
-            shall_shrink = self.payload_storage.associate_with_aggr_data(self.aggr_data)
-        return shall_shrink
-
-    @AggregatorStateIntegrityError.causing_fatal_exit()
-    def maintain_state(self, shall_shrink):
-        assert self.aggr_data is not None
-        assert self.payload_storage is not None
-
-        if not shall_shrink:
-            # TODO later: get rid of the `shall_shrink` arg and this `if` block!
-            #             (once we can stop supporting the legacy format...)
             try:
-                with self.aggr_data_fac.binary_atomic_writer() as aggr_data_writer:
-                    pickle.dump(self.aggr_data, aggr_data_writer, STATE_PICKLE_PROTOCOL)  # noqa
+                with self.aggr_data_fac.binary_reader() as aggr_data_reader:
+                    self.aggr_data = AggregatorData.unpickle(aggr_data_reader)
+                assert self.aggr_data is not None
+                self.payload_storage = PayloadStorage(
+                    self.payload_storage_path,
+                    self.aggr_data,
+                    existing=True,
+                )
+            except FileNotFoundError as exc:
+                LOGGER.warning(
+                    'Some of the aggregator state files do '
+                    'not exist (%s). Discarding everything '
+                    'and initializing a new empty state...',
+                    make_exc_ascii_str(exc)
+                )
+                try:
+                    self._discard_entire_state()
+                except BaseException as exc:
+                    raise AggregatorStateIntegrityError(
+                        f'something wrong, could not discard at least '
+                        f'some component files of the aggregator state! '
+                        f'({make_exc_ascii_str(exc)})'
+                    ) from exc
+
+                self.aggr_data = AggregatorData()
+                assert self.aggr_data is not None
+                self.payload_storage = PayloadStorage(
+                    self.payload_storage_path,
+                    self.aggr_data,
+                    existing=False,
+                )
+                LOGGER.info(
+                    'Prepared a fresh (empty) aggregator state data '
+                    '(to be finally stored in %a) and created a new '
+                    '(empty) payload storage in %a.',
+                    str(self.aggr_data_fac.path),
+                    str(self.payload_storage_path),
+                )
             except BaseException as exc:
                 with contextlib.suppress(Exception):
                     LOGGER.error(
-                        'Most probably, failed to update the aggregator '
-                        'state in %a (%a). However, the old saved state, '
-                        'if any, should be kept intact.',
+                        'Failed to restore the aggregator state data '
+                        'from %a or open the payload storage in %a '
+                        '(%s). Depending on the problem, you may need '
+                        'to deal with that manually!',
                         str(self.aggr_data_fac.path),
-                        make_exc_ascii_str(exc))
+                        str(self.payload_storage_path),
+                        make_exc_ascii_str(exc)
+                    )
                 raise
             else:
                 LOGGER.info(
-                    'Updated the aggregator state in %a.',
+                    'Restored the aggregator state data from '
+                    '%a and opened the payload storage in %a.',
                     str(self.aggr_data_fac.path),
+                    str(self.payload_storage_path),
                 )
-                self.payload_storage.reopen_payload_storage_file()
-            return
-
-        sigint_handler = signal.getsignal(signal.SIGINT)
-        exc_causing_integrity_problem = False
-        try:
-            with self.payload_storage_fac.binary_atomic_writer() as payload_storage_writer:
-                with self.aggr_data_fac.binary_atomic_writer() as aggr_data_writer:
-                    self.payload_storage.shrink_disk_space(payload_storage_writer, self.aggr_data)
-                    pickle.dump(self.aggr_data, aggr_data_writer, STATE_PICKLE_PROTOCOL)  # noqa
-                    # Let's block Ctrl+C for this critical short moment...
-                    sigint_handler = signal.signal(signal.SIGINT, signal.SIG_IGN)
-                exc_causing_integrity_problem = True
-            exc_causing_integrity_problem = False
-            signal.signal(signal.SIGINT, sigint_handler)
-        except BaseException as exc:
-            if exc_causing_integrity_problem:
-                with contextlib.suppress(Exception):
-                    LOGGER.error(
-                        'Most probably, failed to update *consistently* '
-                        'the aggregator state in %a and %a (%a). You '
-                        'may need to deal with this problem manually!',
-                        str(self.aggr_data_fac.path),
-                        str(self.payload_storage_fac.path),
-                        make_exc_ascii_str(exc))
-                raise AggregatorStateIntegrityError(
-                    f'state consistency problem: the aggregator data file '
-                    f'{str(self.aggr_data_fac.path)!a} (over)written '
-                    f'successfully, while an exception occurred when '
-                    f'trying to (over)write the payload storage file '
-                    f'{str(self.payload_storage_fac.path)!a}! '
-                    f'[{make_exc_ascii_str(exc)}]'
-                ) from exc
-            else:
-                with contextlib.suppress(Exception):
-                    LOGGER.error(
-                        'Most probably, failed to update the aggregator '
-                        'state in %a and %a (%a). However, the old saved '
-                        'state should be kept intact.',
-                        str(self.aggr_data_fac.path),
-                        str(self.payload_storage_fac.path),
-                        make_exc_ascii_str(exc))
-                raise
+        except AggregatorStateIntegrityError:
+            self.dirty.set()
+            raise
         else:
-            LOGGER.info(
-                'Updated the aggregator state in %a and %a.',
-                str(self.aggr_data_fac.path),
-                str(self.payload_storage_fac.path),
-            )
-            self.payload_storage.reopen_payload_storage_file()
-        finally:
-            signal.signal(signal.SIGINT, sigint_handler)
+            assert self.aggr_data is not None
+            assert self.payload_storage is not None
+
+    def _discard_entire_state(self):
+        self.aggr_data_fac.path.unlink(missing_ok=True)
+        HardenedBinaryWriter.discard_everything(self.payload_storage_path)
+
+    @contextlib.contextmanager
+    def ensuring_finally_freeing_resources(self):
+        assert self.payload_storage is not None
+        with contextlib.closing(self.payload_storage):
+            try:
+                try:
+                    yield
+                finally:
+                    self.aggr_data = None
+            finally:
+                self.payload_storage = None
+
+    def ensuring_integrity_error_on_payload_storage_corruption(self,
+        *,
+        only_on_exc: bool = False,
+    ):
+        return self.payload_storage.ensuring_integrity_error_on_writer_corruption(
+            only_on_exc=only_on_exc,
+        )
+
+    def store_and_maintain_state(self):
+        assert self.aggr_data is not None
+        assert self.payload_storage is not None
+        self._shrink_payload_storage()
+        self.only_store_state()
 
     @AggregatorStateIntegrityError.causing_fatal_exit()
-    def store_state(self):
+    def _shrink_payload_storage(self):
+        try:
+            self.payload_storage.shrink_disk_space()
+        except AggregatorStateIntegrityError as exc:
+            with contextlib.suppress(Exception):
+                LOGGER.error(
+                    'Failed to shrink the aggregator payload storage '
+                    'in %a (%s), due to a problem that might cause '
+                    'data corruption! This means that the entire '
+                    'aggregator state will be discarded on next start!',
+                    str(self.payload_storage_path),
+                    make_exc_ascii_str(exc),
+                )
+            raise
+        except BaseException as exc:
+            with contextlib.suppress(Exception):
+                LOGGER.warning(
+                    'Failed to shrink the aggregator payload storage '
+                    'in %a (%s), but the storage consistency is '
+                    'retained (nothing really bad happened).',
+                    str(self.payload_storage_path),
+                    make_exc_ascii_str(exc),
+                )
+            raise
+        else:
+            LOGGER.info(
+                'Shrank the aggregator payload storage in %a.',
+                str(self.payload_storage_path),
+            )
+
+    @AggregatorStateIntegrityError.causing_fatal_exit()
+    def only_store_state(self):
         assert self.aggr_data is not None
         assert self.payload_storage is not None
 
         self.payload_storage.close()
         try:
-            with self.aggr_data_fac.binary_atomic_writer() as aggr_data_writer:
-                pickle.dump(self.aggr_data, aggr_data_writer, STATE_PICKLE_PROTOCOL)    # noqa
+            with self.aggr_data_fac.binary_atomic_writer(do_fsync=True) as aggr_data_writer:
+                pickle.dump(self.aggr_data, aggr_data_writer, STATE_PICKLE_PROTOCOL)
         except BaseException as exc:
             with contextlib.suppress(Exception):
                 LOGGER.error(
-                    'Most probably, failed to save the aggregator '
-                    'state to %a (%a). However, the old saved state '
-                    'should be kept intact.',
+                    'Failed to save the aggregator state data to %a (%s), '
+                    'which means that the persisted state can no longer '
+                    'be considered consistent; this means that the entire '
+                    'aggregator state will be discarded on next start!',
                     str(self.aggr_data_fac.path),
-                    make_exc_ascii_str(exc))
+                    make_exc_ascii_str(exc),
+                )
             raise
         else:
             LOGGER.info(
@@ -848,7 +1425,7 @@ class AggregatorDataManager:
                 str(self.aggr_data_fac.path),
             )
 
-    def process_new_message(self, data):
+    def process_new_message(self, recv_event):
         """
         Process a message and check it against the database to detect
         a suppressed event -- adding a new entry to the database if
@@ -862,36 +1439,123 @@ class AggregatorDataManager:
                 if a subsequent event in the group has been received (so
                 it *should* be suppressed + its count should be updated).
         """
-
-        source_data = self.aggr_data.get_or_create_sourcedata(
-            data,
-            self.time_tolerance_per_source.get(data['source']) or self.time_tolerance,
-        )
-        result = source_data.process_event(data)
+        assert self.aggr_data is not None
+        source = recv_event['source']
+        source_data = self.aggr_data.get_or_create_sourcedata(source)
+        result = source_data.process_event(recv_event)
         return result
 
-    def generate_suppressed_events_for_source(self, data):
-        """
-        Called after each event in a given source was processed.
-        Yields suppressed events.
-        """
-        source_data = self.aggr_data.get_sourcedata(data)
-        yield from source_data.generate_suppressed_events()
+    def generate_suppressed_events_for_source(self, source):
+        assert self.aggr_data is not None
+        source_data = self.aggr_data.sources[source]
+        unfinished = (
+            yield from self._generate_suppressed_for_immediate_publication(
+                source_data.generate_suppressed_events()
+            )
+        )
+        if unfinished:
+            self.aggr_data.waiting_for_publication[source] = None
+        return unfinished
 
     def generate_suppressed_events_after_timeout(self):
+        assert self.aggr_data is not None
+        unfinished = (
+            yield from self._generate_suppressed_for_immediate_publication(
+                self._generate_suppressed_events_from_inactive_sources()
+            )
+        )
+        if unfinished:
+            self.aggr_data.waiting_for_publication['ALL-INACTIVE'] = None
+        return unfinished
+
+    def generate_suppressed_events_waiting_for_publication(self):
+        return (
+            yield from self._generate_suppressed_for_immediate_publication(
+                self._generate_all_suppressed_waiting_for_publication()
+            )
+        )
+
+    def _generate_suppressed_for_immediate_publication(
+        self, suppressed,
+    ) -> Generator[dict[str, Any] | None, None, bool]:
+        batching = bool(self._events_per_batch)
+        return (
+            self._generate_batch_of_suppressed_from(suppressed) if batching
+            else self._generate_all_suppressed_from(suppressed)
+        )
+
+    def _generate_batch_of_suppressed_from(self, suppressed):
+        assert self._events_per_batch
+        aggr_data = self.aggr_data
+        batch_len = self._events_per_batch
+        yielded = 0
+        with _throwing_and_closing(suppressed):
+            for event in suppressed:
+                if event is not None:
+                    yield event
+                    yielded += 1
+                aggr_data.dispensable_payloads_count += 1
+                if yielded >= batch_len:
+                    return True
+        return False
+
+    def _generate_all_suppressed_from(self, suppressed):
+        aggr_data = self.aggr_data
+        yielded = 0
+        with _throwing_and_closing(suppressed):
+            for event in suppressed:
+                if event is not None:
+                    yield event
+                    yielded += 1
+                aggr_data.dispensable_payloads_count += 1
+        return False
+
+    def _generate_all_suppressed_waiting_for_publication(self):
+        assert self.aggr_data is not None
+        aggr_data_sources = self.aggr_data.sources
+        waiting_for_publication = self.aggr_data.waiting_for_publication
+
+        while waiting_for_publication:
+            source = next(iter(waiting_for_publication))
+            if source == 'ALL-INACTIVE':
+                suppressed = self._generate_suppressed_events_from_inactive_sources()
+            else:
+                suppressed = aggr_data_sources[source].generate_suppressed_events()
+
+            try:
+                del waiting_for_publication[source]
+                yield from suppressed
+            except:
+                # Re-add, but at the end of the waiting queue.
+                waiting_for_publication[source] = None
+                raise
+
+    def _generate_suppressed_events_from_inactive_sources(self):
         """Scans all stored sources and based on real time
          (i.e. source has been inactive for defined time)
         generates suppressed events for inactive sources
         """
-        LOGGER.debug('Detecting inactive sources after tick timout')
-        now = datetime.datetime.utcnow()
+        LOGGER.debug('Detecting inactive sources after tick timeout')
+        now = dt.datetime.utcnow()
         for source_data in self.aggr_data.sources.values():
             LOGGER.debug('Checking source: %a', source_data)
-            if source_data.last_active + SOURCE_INACTIVITY_TIMEOUT < now:
+            if source_data.get_inactivity_deadline() < now:
                 LOGGER.debug('Source inactive. Generating suppressed events')
-                for event_type, event in source_data.generate_suppressed_events_after_inactive():
-                    LOGGER.debug('%a: %a', event_type, event)
-                    yield event_type, event
+                yield from source_data.generate_suppressed_events_after_inactive()
+
+    def get_dispensable_payloads_count(self) -> int:
+        aggr_data = self._get_aggr_data()
+        return aggr_data.dispensable_payloads_count
+
+    def reset_dispensable_payloads_count(self) -> None:
+        aggr_data = self._get_aggr_data()
+        aggr_data.dispensable_payloads_count = 0
+
+    def _get_aggr_data(self) -> AggregatorData:
+        aggr_data = self.aggr_data
+        if aggr_data is None:
+            raise RuntimeError('`aggr_data` not yet restored/initialized')
+        return aggr_data
 
 
 class Aggregator(ConfigMixin, LegacyQueuedBase):
@@ -909,22 +1573,72 @@ class Aggregator(ConfigMixin, LegacyQueuedBase):
         'exchange_type': 'topic',
     }
 
+    # Guarantee that `start_publishing()` will be
+    # called before any call to `input_callback().
+    allow_input_setup_before_output_setup = False
+
     config_spec = '''
         [aggregator]
+
+        # Path to the aggregator's local database file (the file is
+        # created automatically if it does not exist). The path may
+        # contain a `~`-based home directory placeholder.
         dbpath
-        time_tolerance :: int
+
+        # Aggregation time window size in seconds. `aggregation_period`
+        # specifies the global default; `aggregation_period_per_source`
+        # allows to customize the setting for particular sources.
+        aggregation_period = 43200 :: int
+        aggregation_period_per_source = {} :: py_namespaces_dict
+
+        # Tolerance for *out-of-order* input. Events with `time` values
+        # being less than the current *tracked time* (the largest value
+        # of `time` seen so far for a particular source) by a number of
+        # seconds exceeding this setting *may* (not necessarily will)
+        # be rejected. `time_tolerance` specifies the global default;
+        # `time_tolerance_per_source` allows to customize the setting
+        # for particular sources.
+        time_tolerance = 600 :: int
         time_tolerance_per_source = {} :: py_namespaces_dict
 
-        # approximate number of processed aggregation groups that causes
-        # restart of the aggregator machinery -- to shrink the disk space
-        # occupied by the payload storage file (and, possibly, to perform
-        # other necessary maintenance operations...)
-        finished_groups_count_triggering_restart = 10_000_000 :: int
+        # Larger numbers of suppressed events are published in batches
+        # to avoid starving the IO loop and filling output buffers too
+        # much; `events_per_batch` specifies the batch size (number of
+        # events per batch). To customize the time interval between
+        # batches, set `pause_between_batches`. To disable the feature,
+        # set `events_per_batch` to 0 (then any pending events restored
+        # from a batched run will be published synchronously at the next
+        # aggregator startup, just once).
+        events_per_batch = 5000 :: int
+        pause_between_batches = 0.02 :: float
+
+        # `max_source_held_groups` allows to impose an approximate limit
+        # of aggregation groups held in operational memory for a source
+        # (it is checked separately for each source); when exceeded for
+        # a source, the source's suppressed events are generated even if
+        # the aggregation window upper limit (see: `aggregation_period`
+        # and `aggregation_period_per_source`...) has not been reached.
+        # The value of 0 (which is the default) disables the mechanism.
+        max_source_held_groups = 0 :: int
+
+        # `dispensable_payloads_count_triggering_clean_stop` specifies the
+        # approximate limit of processed aggregation groups that causes
+        # stopping (or restarting within the same Python interpreter if
+        # the `run_in_loop` option is true) the aggregator machinery --
+        # to shrink the disk space occupied by the payload storage file.
+        # To disable the feature, set this option to 0. (*But* then the
+        # payload storage size will keep growing indefinitely!)
+        dispensable_payloads_count_triggering_clean_stop = 10_000_000 :: int
+        run_in_loop = false :: bool
     '''
 
     def __init__(self, **kwargs):
         config = self.config = self.get_config_section()
         config['dbpath'] = os.path.expanduser(config['dbpath'])
+        self._prepare_options_specifying_time_intervals(config)
+        self._prepare_other_non_negative_num_options(config)
+        aggregator_config_cv.set(config)
+
         dbpath_dirname = os.path.dirname(config['dbpath'])
         try:
             os.makedirs(dbpath_dirname, 0o700)
@@ -941,134 +1655,300 @@ class Aggregator(ConfigMixin, LegacyQueuedBase):
             raise Exception(f'stopping the aggregator - write access '
                             f'to the state directory needed; its path: '
                             f'{config["dbpath"]!a}')
-        self.db = AggregatorDataManager(
-            config['dbpath'],
-            time_tolerance=datetime.timedelta(seconds=config['time_tolerance']),
-            time_tolerance_per_source=self._prepare_time_tolerance_per_source(config),
-        )
+
+        self.run_in_loop = config['run_in_loop']
         self.timeout_id = None   # id of the 'tick' timeout that executes source cleanup
-        self._finished_groups_count = 0
+        self.db = AggregatorDataManager(
+            dbpath=config['dbpath'],
+            events_per_batch=config['events_per_batch'],
+        )
+        self._pause_between_batches = config['pause_between_batches']
+        self._next_batch_needed = False
+        self._next_batch_scheduled = False
 
-    def _prepare_time_tolerance_per_source(self, config):
+    def _prepare_options_specifying_time_intervals(self, config):
+        opt = '???'
         try:
-            return {
-                source: datetime.timedelta(seconds=time_tolerance)
-                for source, time_tolerance in config['time_tolerance_per_source'].items()}
+            for opt in ('time_tolerance', 'aggregation_period'):
+                config[opt] = dt.timedelta(
+                    seconds=self._non_negative(config[opt]),
+                )
+            for opt in ('time_tolerance_per_source', 'aggregation_period_per_source'):
+                config[opt] = {
+                    source: dt.timedelta(seconds=self._non_negative(interval))
+                    for source, interval in config[opt].items()
+                }
         except Exception as exc:
-            raise ConfigError('problem with option `time_tolerance_per_source`') from exc
+            raise ConfigError(
+                f'problem with the `{opt}` option, supposed to specify '
+                f'a non-negative time interval(s)... ({ascii_str(exc)})'
+            ) from exc
 
-    def run(self):
+    def _prepare_other_non_negative_num_options(self, config):
+        opt = '???'
         try:
-            super().run()
-        except BaseException as exc:
-            if self._is_caused_by_sigint_or_amqp_problem(exc):
-                self.db.store_state()
-                try:
-                    self.stop()
-                except Exception as e:
-                    LOGGER.error(
-                        f'Suppressing an exception from {self.stop.__qualname__} (%s). '
-                        f'Note that the aggregator state has already been saved anyway.',
-                        make_exc_ascii_str(e), exc_info=True)
-            else:
-                LOGGER.error(
-                    f'Exiting because of an unexpected exception (%s). '
-                    f'The aggregator state will *not* be saved!',
-                    make_exc_ascii_str(exc))
-            raise
-        else:
-            self.db.store_state()
+            for opt in (
+                'events_per_batch',
+                'pause_between_batches',
+                'max_source_held_groups',
+                'dispensable_payloads_count_triggering_clean_stop',
+            ):
+                config[opt] = self._non_negative(config[opt])
+        except Exception as exc:
+            raise ConfigError(
+                f'problem with the `{opt}` option, supposed to specify '
+                f'a non-negative number... ({ascii_str(exc)})'
+            ) from exc
 
-    def _is_caused_by_sigint_or_amqp_problem(self, exc):
-        seen_exceptions = set()
-        while (isinstance(exc, SystemExit) and
-               (c := get_unseen_cause_or_context_exc(exc, seen_exceptions)) is not None):
-            exc = c
-        return isinstance(exc, (KeyboardInterrupt, AMQPError, n6AMQPCommunicationError))
+    @staticmethod
+    def _non_negative(i: int):
+        if i < 0:
+            raise ConfigError(f'{i} is negative')
+        return i
+
+    @AggregatorStateIntegrityError.causing_fatal_exit()
+    def run(self):
+        db = self.db
+        with db.dirty as dirty, \
+             db.ensuring_finally_freeing_resources():
+
+            dirty.set()
+            try:
+                with db.ensuring_integrity_error_on_payload_storage_corruption():
+                    super().run()
+            except BaseException as exc:
+                if self._is_integrity_error_or_caused_by_it(exc):
+                    raise
+
+                db.only_store_state()
+                # Here we can assume our state is consistent and safely stored.
+                dirty.unset()
+
+                if self._is_ki_or_amqp_error_or_sys_exit_caused_by_it(exc):
+                    try:
+                        self.stop()
+                    except Exception as e:
+                        LOGGER.error(
+                            f'Suppressing an exception from {self.stop.__qualname__} (%s). '
+                            f'Note that the aggregator state has already been saved anyway.',
+                            make_exc_ascii_str(e), exc_info=True)
+                else:
+                    LOGGER.error(
+                        f'Exiting because of an unexpected exception (%s). '
+                        f'But relax. The aggregator state has been saved.',
+                        make_exc_ascii_str(exc)
+                    )
+                raise
+            else:
+                try:
+                    db.store_and_maintain_state()
+                except BaseException as exc:
+                    if self._is_integrity_error_or_caused_by_it(exc):
+                        raise
+
+                    db.only_store_state()
+                    # Here we can assume our state is consistent and safely stored.
+                    dirty.unset()
+
+                    if not self._is_ki_or_amqp_error_or_sys_exit_caused_by_it(exc):
+                        LOGGER.error(
+                            f'Exiting with an exception (%s). But relax. '
+                            f'The aggregator state has been saved.',
+                            make_exc_ascii_str(exc)
+                        )
+                    raise
+                else:
+                    # Here we can assume our state is consistent and safely stored.
+                    dirty.unset()
+
+    @staticmethod
+    def _is_integrity_error_or_caused_by_it(exc):
+        try:
+            return any(
+                isinstance(e, AggregatorStateIntegrityError)
+                for e in walk_exception_chain(
+                    exc, accept_suppressed_context=True,
+                )
+            )
+        finally:
+            del exc  # (break the traceback-related reference cycle, if any)
+
+    @staticmethod
+    def _is_ki_or_amqp_error_or_sys_exit_caused_by_it(exc):
+        try:
+            cause_exc_types = (
+                KeyboardInterrupt, AMQPError, n6AMQPCommunicationError,
+            )
+            return (
+                isinstance(exc, cause_exc_types)
+                or isinstance(exc, SystemExit) and any(
+                    isinstance(e, cause_exc_types)
+                    for e in walk_exception_chain(
+                        exc, accept_suppressed_context=True,
+                    )
+                )
+            )
+        finally:
+            del exc  # (break the traceback-related reference cycle, if any)
 
     @AggregatorStateIntegrityError.causing_fatal_exit()
     def input_callback(self, routing_key, body, properties):
         record_dict = RecordDict.from_json(body)
         with self.setting_error_event_info(record_dict):
-            data = dict(record_dict)
-            if '_group' not in data:
+            recv_event = dict(record_dict)
+            if '_group' not in recv_event:
                 raise n6QueueProcessingException("Hi-frequency source missing '_group' field.")
-            self.process_event(data)
+            with self.db.ensuring_integrity_error_on_payload_storage_corruption(
+                only_on_exc=True,
+            ):
+                self.process_event(recv_event)
 
         if self._should_restart():
             self.trigger_inner_stop_trying_gracefully_shutting_input_then_output()
+            self.db.reset_dispensable_payloads_count()
 
-    def process_event(self, data):
+    def process_event(self, recv_event):
         """
         Process an incoming event (got from the AMQP input queue(s)),
         performing event aggregation, and publishing the event if that
         is necessary. It may also trigger generation and publication of
         other suppressed events originating from the same *source*...
         """
-        do_publish_new_message = self.db.process_new_message(data)
+        do_publish_new_message = self.db.process_new_message(recv_event)
         if do_publish_new_message:
-            self.publish_event(('event', data))
-        for event_type, event in self.db.generate_suppressed_events_for_source(data):
-            if event is not None:
-                self.publish_event((event_type, event))
-            self._finished_groups_count += 1
+            self.publish_event('event', recv_event.copy())
+        self._publish_suppressed_and_schedule_next_batch_if_needed(
+            self.db.generate_suppressed_events_for_source(recv_event['source'])
+        )
 
     def start_publishing(self):
-        """
-        Ensure that triggering generation and publication of suppressed
-        events will be attempted periodically for all relevant *sources*
-        -- independently of whether and when incoming events appear...
-        """
-        self.set_timeout()
+        # Ensure that triggering generation and publication of suppressed
+        # events will be attempted periodically for all relevant *sources*
+        # -- independently of whether and when incoming events appear...
+        self._schedule_next_flush_of_inactive_sources()
 
-    def set_timeout(self):
+        # Resume pending events from previous aggregator runs.
+        if self.config['events_per_batch']:
+            # Just make any pending suppressed events to be published
+            # soon (in batches).
+            self._schedule_publishing_next_batch_of_suppressed()
+        else:
+            # Publish any pending suppressed events now, synchronously.
+            self._publish_next_batch_of_suppressed_if_any()
+
+    def _schedule_next_flush_of_inactive_sources(self):
         LOGGER.debug('Setting tick timeout')
-        self.timeout_id = self._connection.add_timeout(TICK_TIMEOUT, self.on_timeout)
+        self.timeout_id = self._connection.add_timeout(
+            INACTIVITY_CHECK_TICK,
+            self._flush_inactive_sources,
+        )
 
     @AggregatorStateIntegrityError.causing_fatal_exit()
-    def on_timeout(self):
+    def _flush_inactive_sources(self):
         LOGGER.debug('Tick passed')
-        for event_type, event in self.db.generate_suppressed_events_after_timeout():
-            if event is not None:
-                self.publish_event((event_type, event))
-            self._finished_groups_count += 1
+        self._publish_suppressed_and_schedule_next_batch_if_needed(
+            self.db.generate_suppressed_events_after_timeout()
+        )
+        if self._should_restart():
+            self.trigger_inner_stop_trying_gracefully_shutting_input_then_output(
+                immediately=True,
+            )
+            self.db.reset_dispensable_payloads_count()
+        else:
+            self._schedule_next_flush_of_inactive_sources()
+            gc.collect()
+
+    @AggregatorStateIntegrityError.causing_fatal_exit()
+    def _publish_next_batch_of_suppressed_if_any(self):
+        self._next_batch_scheduled = False
+        if self.is_shutting_down():
+            return
+        if self._should_restart():
+            self.trigger_inner_stop_trying_gracefully_shutting_input_then_output(
+                immediately=True,
+            )
+            self.db.reset_dispensable_payloads_count()
+            return
+        self._publish_suppressed_and_schedule_next_batch_if_needed(
+            self.db.generate_suppressed_events_waiting_for_publication(),
+            is_continuation=True,
+        )
+
+    def _publish_suppressed_and_schedule_next_batch_if_needed(
+        self, suppressed, *, is_continuation=False,
+    ):
+        gen = self._generate_suppressed_and_update_need_for_next_batch(suppressed)
+        with _throwing_and_closing(gen):
+            for event in gen:
+                self.publish_event('suppressed', event)
 
         if self._should_restart():
-            self.trigger_inner_stop_trying_gracefully_shutting_input_then_output(immediately=True)
-        else:
-            self.set_timeout()
+            if is_continuation:
+                self.trigger_inner_stop_trying_gracefully_shutting_input_then_output(
+                    immediately=True,
+                )
+                self.db.reset_dispensable_payloads_count()
+        elif self._next_batch_needed and not self._next_batch_scheduled:
+            self._schedule_publishing_next_batch_of_suppressed()
+            self._next_batch_needed = False
+
+    def _generate_suppressed_and_update_need_for_next_batch(self, suppressed):
+        self._next_batch_needed = (yield from suppressed)
+
+    def _schedule_publishing_next_batch_of_suppressed(self):
+        self._connection.add_timeout(
+            self._pause_between_batches,
+            self._publish_next_batch_of_suppressed_if_any,
+        )
+        self._next_batch_scheduled = True
 
     def _should_restart(self):
-        count_triggering_restart = self.config['finished_groups_count_triggering_restart']
-        return self._finished_groups_count >= count_triggering_restart > 0
+        count_triggering_restart = self.config['dispensable_payloads_count_triggering_clean_stop']
+        return self.db.get_dispensable_payloads_count() >= count_triggering_restart > 0
 
-    def publish_event(self, data):
+    def publish_event(self, event_type, event):
         """Publish the given event to the output AMQP exchange."""
-        event_type, payload = data
-        if event_type is None:
-            return
-        cleaned_payload = self._get_cleaned_payload(event_type, payload)
-        source_provider, source_channel = cleaned_payload['source'].split('.')
+        event['type'] = event_type
+        event.pop('_group', None)
+        source_provider, source_channel = event['source'].split('.')
         rk = f'{event_type}.aggregated.{source_provider}.{source_channel}'
-        body = json.dumps(cleaned_payload)
+        body = json.dumps(event)
         self.publish_output(routing_key=rk, body=body)
 
-    def _get_cleaned_payload(self, event_type, payload):
-        cleaned_payload = payload.copy()
-        cleaned_payload['type'] = event_type
-        cleaned_payload.pop('_group', None)
 
-        ####################################################################
-        # This is a *temporary hack* to clean data already put into the    #
-        # aggregator state by an old -- pre-#8814 -- code...               #
-        from n6lib.record_dict import RecordDict
-        RecordDict._update_given_data_by_pipelining_items_thru_rd(
-            cleaned_payload,
-            keys=('dip', 'address', 'enriched', 'name', 'id', 'category', 'source'))
-        # ^^^ to be removed!!! ^^ to be removed!!! ^^ to be removed!!! ^^^ #   see ticket #8899
-        ####################################################################
+aggregator_config_cv: contextvars.ContextVar[ConfigSection] = (
+    contextvars.ContextVar('aggregator_config')
+)
 
-        return cleaned_payload
+
+_G = TypeVar('_G', bound=Generator[Any, Any, Any])
+
+@contextlib.contextmanager
+def _throwing_and_closing(generator: _G) -> Generator[_G]:
+    # Minor helper used here and there...
+    try:
+        yield generator
+    except BaseException as exc:
+        try:
+            yielded_unexpectedly = generator.throw(exc)
+        except StopIteration as si:
+            if si.value is not None:
+                raise RuntimeError(
+                    f'{generator=!a} unexpectedly ignored the exception '
+                    f'thrown into it ({make_exc_ascii_str(exc)}) and '
+                    f'returned {si.value!a}'
+                ) from exc
+        except:
+            raise
+        else:
+            raise RuntimeError(
+                f'{generator=!a} unexpectedly ignored the exception '
+                f'thrown into it ({make_exc_ascii_str(exc)}) and '
+                f'yielded {yielded_unexpectedly!a}'
+            ) from exc
+        raise
+    finally:
+        generator.close()
 
 
 def main():
@@ -1083,6 +1963,12 @@ def main():
         while True:
             a = Aggregator()
             a.run()
+            if a.run_in_loop:
+                del a
+                gc.collect()
+            else:
+                LOGGER.info('OK, exiting gracefully...')
+                break
 
 
 if __name__ == '__main__':

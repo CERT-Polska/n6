@@ -2,7 +2,6 @@
 
 import csv
 from io import StringIO
-from typing import Optional
 
 from n6lib.common_helpers import open_file
 

@@ -1,4 +1,4 @@
-# Copyright (c) 2018-2025 NASK. All rights reserved.
+# Copyright (c) 2018-2026 NASK. All rights reserved.
 
 import datetime
 import unittest
@@ -250,7 +250,7 @@ class TestValidators(unittest.TestCase):
 
     @foreach(
         param(val='info@example.com'),
-        param(val='ex123@example.com'),
+        param(val='ex+123@example.com'),
         param(val='uPPercase@example.com'),
         param(val='      valiD.V_a-l@s-p-a-m.example.com   '),
         param(val='another-val@email'),
@@ -542,7 +542,7 @@ class TestValidators(unittest.TestCase):
     )
     @foreach(
         param(val='info@example.com'),
-        param(val='ex123@example.com'),
+        param(val='ex+123@example.com'),
         param(val='  valid.v_a-l@s-p-a-m.example.com  '),
         param(val='another-val@email'),
         param(val='123@321.org'),
@@ -557,7 +557,7 @@ class TestValidators(unittest.TestCase):
 
     @foreach(
         'info@example.com',
-        'ex123@example.com',
+        'ex+123@example.com',
         '  valid.v_a-l@s-p-a-m.example.com  ',
         'another-val@email',
         '123@321.org',
@@ -570,7 +570,7 @@ class TestValidators(unittest.TestCase):
     @foreach(
         'uPPercase@example.com',
         'info@example.com',
-        'ex123@example.com',
+        'ex+123@example.com',
         '      valiD.V_a-l@s-p-a-m.example.com   ',
         'another-val@email',
         '123@321.org',
@@ -937,6 +937,20 @@ class TestValidators(unittest.TestCase):
         (Org, 'org_id'),
         (RegistrationRequest, 'org_id'),
         (OrgGroup, 'org_group_id'),
+        (CriteriaContainer, 'label'),
+        (Subsource, 'label'),
+        (SubsourceGroup, 'label'),
+        (Agreement, 'label'),
+    )
+    def test_setting_ldap_not_safe_chars(self, model, tested_arg):
+        val = 'exa+mple'
+        expected_msg_pattern = r'\billegal character'
+        self._test_illegal_values(model, {tested_arg: val}, FieldValueError, expected_msg_pattern)
+
+    @foreach(
+        (Org, 'org_id'),
+        (RegistrationRequest, 'org_id'),
+        (OrgGroup, 'org_group_id'),
         (User, 'login'),
         (RegistrationRequest, 'email'),
         (OrgConfigUpdateRequestUserAdditionOrActivationRequest, 'user_login'),
@@ -946,8 +960,8 @@ class TestValidators(unittest.TestCase):
         (SubsourceGroup, 'label'),
         (Agreement, 'label'),
     )
-    def test_setting_ldap_not_safe_chars(self, model, tested_arg):
-        val = 'exa+mple'
+    def test_setting_ldap_not_safe_and_non_plus_chars(self, model, tested_arg):
+        val = 'exa=mple'
         expected_msg_pattern = r'\billegal character'
         self._test_illegal_values(model, {tested_arg: val}, FieldValueError, expected_msg_pattern)
 

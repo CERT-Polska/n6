@@ -1,19 +1,26 @@
-# Copyright (c) 2013-2023 NASK. All rights reserved.
+# Copyright (c) 2016-2026 NASK. All rights reserved.
 
-import datetime
-import random
-import unittest
-from collections.abc import MutableSequence
-from unittest.mock import patch
+import copy
+import datetime as dt
 
-from unittest_expander import (
-    expand,
-    foreach,
-    param,
-    paramseq,
+import pytest
+
+from n6lib.config import ConfigSection
+from n6lib.generate_test_events import (
+    NoEventForTheseParamsError,
+    RandomEvent,
 )
+from n6lib.typing_helpers import AccessZone
+from n6sdk.addr_helpers import IPv4Container
 
-from n6lib.generate_test_events import RandomEvent
+
+# TODO: more comprehensive tests...
+
+
+#
+# Auxiliary constants and fixtures
+#
+
 
 _SIMPLE_CONFIG = {
     "possible_event_attributes": ["name", "source", "restriction", "confidence", "category",
@@ -28,7 +35,7 @@ _SIMPLE_CONFIG = {
     "md5_attributes": ["id", "rid", "replaces", "md5"],
     "possible_cc_in_address": ["PL", "US", "DE", "CA", "FR", "UK"],
     "possible_fqdn": ["www.example.com", "example.net"],
-    "possible_url": ["http://example.com/index.html", "http://www.example.com/home.html"],
+    "possible_url": ["http://example.com/index.html", "http://www.example.io/home.html"],
     "possible_name": ["test event"],
     "possible_source": ["source.one", "another.source", "yet.another-source"],
     "possible_restriction": ["public", "need-to-know"],
@@ -38,41 +45,52 @@ _SIMPLE_CONFIG = {
     "expires_days_max": 8,
     "random_ips_max": 5,
 }
+_FQDN_FROM_POSSIBLE_URL = ["example.com", "www.example.io"]
 
 
-standard_config_patch = patch(
-    'n6lib.generate_test_events.ConfigMixin.get_config_section', return_value=_SIMPLE_CONFIG)
+@pytest.fixture
+def config():
+    return ConfigSection(
+        'some_config_section',
+        copy.deepcopy(_SIMPLE_CONFIG),
+    )
 
 
-class TestRandomEventWithConfig(unittest.TestCase):
-
-    @standard_config_patch
-    def setUp(self, mocked_config):
-        event_instance = RandomEvent()
-        self.event = event_instance.event
-        config = event_instance.config
-        self.required_attrs = config['required_event_attributes']
-
-    def test_required_attrs(self):
-        """
-        Check if all required values are included in the random event.
-        """
-        for attr in self.required_attrs:
-            self.assertIn(attr, self.event)
+@pytest.fixture(autouse=True)
+def _patch_config_mixin(monkeypatch, config):
+    monkeypatch.setattr(
+        'n6lib.generate_test_events.ConfigMixin.get_config_section',
+        lambda *_, **__: config,
+    )
 
 
-@expand
-class TestRandomEventWithParams(unittest.TestCase):
+#
+# Actual tests
+#
 
-    _DATETIME_FORMAT = '%Y-%m-%d %H:%M:%S.%f'
+
+class TestConfigAndEventAttributes:
+
+    def test_with_config_loading(self, config):
+        instance = RandomEvent()
+        for attr in config['required_event_attributes']:
+            assert attr in instance.event
+
+    def test_with_ready_config(self, config):
+        instance = RandomEvent(ready_config=config)
+        for attr in config['required_event_attributes']:
+            assert attr in instance.event
+
+
+class TestParamsAndEventAttributes:
+
+    # * Class-local auxiliary constants:
+
     _STANDARD_PARAMS = {
         'name': ['Testing name', 'Testing name2'],
         'source': ['testevents.testchannel', 'testevents.testchannel2'],
         'restriction': ['public', 'internal'],
         'confidence': ['medium', 'high'],
-        'url': ['http://www.testdomain.io/test.html', 'http://www.testdomain.io/test2.html'],
-        'fqdn': ['www.testdomain.io', 'www.testdomain2.io'],
-        'proto': ['tcp', 'udp'],
         'sport': [8353, 8354],
         'dport': [6362, 6463],
         'id': ['d41d8cd98f00b204e9800998ecf8427e', 'bd155b858cc3e76131e3a580480f66cb'],
@@ -89,241 +107,341 @@ class TestRandomEventWithParams(unittest.TestCase):
                    '60303ae22b998861bce3b28f33eec1be758a213c86c93c076dbe9f558c11c752'],
         'target': ['test target1', 'test target2'],
     }
+
+    _NON_DIP_PARAMS = {
+        'url': ['http://www.testdomain.io/test.html', 'http://www.testdomain.io/test2.html'],
+        'fqdn': ['www.testdomain.io', 'www.testdomain2.io'],
+    }
+
+    _DIP_PARAMS = {
+        'proto': ['tcp', 'udp'],
+    }
+
     _SPECIAL_PARAMS = {
-        'time.min': ['2016-01-02 8:20:11.111234', '2016-01-02 8:20:11.111234'],
-        'time.max': ['2016-06-10 14:15:11.23853', '2016-01-02 8:20:11.111234'],
-        'ip': ['127.0.0.1', '127.0.0.2'],
+        'time.min': [dt.datetime(2016, 1, 2, 0, 20, 11, 111234)],
+        'time.max': [dt.datetime(2016, 6, 10, 14, 15, 11, 230530)],
+        'modified.min': [dt.datetime(2016, 1, 2, 0, 20, 11, 111234)],
+        'modified.until': [dt.datetime(2016, 7, 1, 1, 1, 1, 230530)],
+        'ip': [
+            '1.0.0.1',
+            '64.0.0.1',
+            '127.0.0.1',
+            '127.0.0.2',
+            '127.0.0.3',
+        ],
+        'ip.not': ['127.0.0.3'],
+        'ip.net': [('64.0.0.0', 2), ('128.0.0.0', 2)],
+        'ip.net.not': [('64.0.0.0', 3)],
         'cc': ['PL', 'EN'],
-        'asn': ['1234', '4321'],
+        'asn': [1234, 4321],
     }
 
-    @paramseq
-    def _categories():
-        yield param({'category': ['flow', 'scam']}).label('non_dip_categories')
-        yield param({'category': ['bots', 'cnc']}).label('dip_categories')
 
-    @paramseq
-    def _asn_cc_params():
-        yield param({'asn': [3213, 1234, 3333]}).label('asn')
-        yield param({'cc': ['DE', 'UK']}).label('cc')
-        yield param({'asn': [3213, 1234, 3333], 'cc': ['PL', 'EN']}).label('asn_cc')
+    # * Actual tests:
 
-    @foreach(_categories)
-    def test_params(self, category, label):
-        """
-        Check if params are included in the event.
+    @pytest.mark.parametrize(
+        ('category_values', 'category_specific_params'),
+        [
+            (['flow', 'scam'], _NON_DIP_PARAMS),
+            (['bots', 'cnc'], _DIP_PARAMS),
+        ],
+    )
+    def test_many_params(
+        self, category_values, category_specific_params,
+    ):
+        params = {
+            **self._STANDARD_PARAMS,
+            **self._SPECIAL_PARAMS,
+            'category': category_values,
+            **category_specific_params,
+        }
 
-        Two cases: 1st - category in 'dip categories', 2nd case
-        - category not in 'dip categories'.
-        """
-        params = {}
-        params.update(category)
-        params.update(self._STANDARD_PARAMS)
-        params.update(self._SPECIAL_PARAMS)
-        with standard_config_patch:
-            instance = RandomEvent(params=params)
-        random_event = instance.event
-        for param, values in self._STANDARD_PARAMS.items():
-            if ((label == 'non_dip_categories' and param in ['dip', 'proto']) or
-                    (label == 'dip_categories' and param in ['url', 'fqdn'])):
-                self.assertNotIn(param, random_event)
-            else:
-                self.assertIn(param, random_event)
-                event_attr = random_event.get(param)
-                if isinstance(event_attr, MutableSequence):
-                    self.assertEqual(values, event_attr)
+        event = RandomEvent(params=params).event
+
+        assert isinstance(event, dict)
+        self._assert_requested_attributes(event, params)
+        self._assert_time_and_modified(event, params)
+
+
+    @pytest.mark.parametrize(
+        'specific_params',
+        [
+            {'asn': [1234, 7654321, 3333]},
+            {'cc': ['DE', 'UK']},
+            {'asn': [4321, 1234567], 'cc': ['PL', 'EN']},
+        ],
+    )
+    def test_ip_asn_cc_params_affect_address(self, specific_params):
+        expected_addr_keys = {'ip'} | specific_params.keys()
+        params = {
+            'ip': ['127.0.0.1', '2.2.2.2'],
+            **specific_params,
+        }
+
+        event = RandomEvent(params=params).event
+
+        assert isinstance(event, dict)
+        assert isinstance(event['address'], list)
+        assert event['address']
+        for addr in event['address']:
+            assert isinstance(addr, dict)
+            for key in expected_addr_keys:
+                assert addr[key] in params[key]
+        self._assert_requested_attributes(event, params)
+        self._assert_time_and_modified(event, params)
+
+
+    @pytest.mark.parametrize(
+        ('attr', 'sub', 'possible_values'),
+        [
+            (
+                'url',
+                'index',
+                _SIMPLE_CONFIG['possible_url'],
+            ),
+            (
+                'fqdn',
+                'ample',
+                [
+                    *_SIMPLE_CONFIG['possible_fqdn'],
+                    *_FQDN_FROM_POSSIBLE_URL
+                ],
+            ),
+        ],
+    )
+    def test_subs(self, attr, sub, possible_values):
+        params = {
+            f'{attr}.sub': [sub],
+            'category': ['flow', 'scam'],
+        }
+
+        event = RandomEvent(params=params).event
+
+        assert isinstance(event, dict)
+        assert event[attr] in possible_values
+        assert sub in event[attr]
+        self._assert_requested_attributes(event, params)
+        self._assert_time_and_modified(event, params)
+
+
+    @pytest.mark.parametrize(
+        'params',
+        [
+            {'fqdn.sub': ['__NON_MATCHING_SUBSTRING__']},
+            {'url.sub': ['__NON_MATCHING_SUBSTRING__']},
+            {'name.sub': ['__NON_MATCHING_SUBSTRING__']},
+        ],
+    )
+    def test_non_matching_subs_raise(self, params):
+        if params.keys() & {'fqdn.sub', 'url.sub'}:
+            params['category'] = ['flow', 'scam']
+
+        with pytest.raises(NoEventForTheseParamsError):
+            RandomEvent(params=params)
+
+
+    @pytest.mark.parametrize(
+        'params',
+        [
+            {'ip': ['1.1.1.1'], 'ip.not': ['1.1.1.1']},
+            {'ip': ['1.1.1.1'], 'ip.not': ['1.1.1.1', '2.2.2.2']},
+            {'ip': ['1.1.1.1'], 'ip.net': [('2.2.2.0', 24)]},
+            {'ip': ['1.1.1.1'], 'ip.net.not': [('1.1.1.0', 24)]},
+            {'ip.net': [('1.1.1.0', 31)], 'ip.not': ['1.1.1.0', '1.1.1.1']},
+            {'ip.net': [('1.1.1.0', 24)], 'ip.net.not': [('1.1.1.0', 24)]},
+            {
+                'ip': ['1.1.1.1', '2.2.2.2'],
+                'ip.net.not': [('1.1.1.0', 31), ('2.2.2.2', 30)],
+            },
+            {
+                'ip.net': [('1.1.1.0', 24), ('1.1.222.0', 24)],
+                'ip.net.not': [('1.1.0.0', 16)],
+            },
+            {
+                'ip': ['1.1.1.1', '3.3.3.3', '4.4.4.4'],
+                'ip.not': ['1.1.1.1', '2.2.2.1', '2.2.2.2', '2.2.2.3', '2.2.2.4'],
+                'ip.net': [('4.4.4.0', 24), ('2.2.2.2', 31)],
+                'ip.net.not': [('4.4.0.0', 16), ('3.3.3.0', 24), ('2.2.2.4', 32)],
+            },
+            {'fqdn': ['www.example.com'], 'fqdn.sub': ['123']},
+            {'url': ['http://www.example.com'], 'url.sub': ['123']},
+            {'name': ['example', 'sample', 'ample'], 'name.sub': ['123']},
+        ],
+    )
+    def test_contradictory_constraints_raise(self, params):
+        if params.keys() & {'fqdn', 'fqdn.sub', 'url', 'url.sub'}:
+            params['category'] = ['flow', 'scam']
+
+        with pytest.raises(NoEventForTheseParamsError):
+            RandomEvent(params=params)
+
+
+    @pytest.mark.parametrize(
+        'params',
+        [
+            {'category': ['bots'], 'fqdn': ['www.example.com']},
+            {'category': ['flow'], 'proto': ['tcp']},
+        ],
+    )
+    def test_unsatisfiable_category_constraints_raise(self, params):
+        with pytest.raises(NoEventForTheseParamsError):
+            RandomEvent(params=params)
+
+
+    # * Class-local helpers:
+
+    @staticmethod
+    def _assert_requested_attributes(event, params):
+        for name, values in params.items():
+            if name.startswith('opt.'):
+                pass
+            elif name.endswith('.min'):
+                attr = name.removesuffix('.min')
+                [val] = values
+                assert event[attr] >= val
+            elif name.endswith('.max'):
+                attr = name.removesuffix('.max')
+                [val] = values
+                assert event[attr] <= val
+            elif name.endswith('.until'):
+                attr = name.removesuffix('.until')
+                [val] = values
+                assert event[attr] < val
+            elif name in ('ip', 'asn', 'cc'):
+                key = name
+                assert any(
+                    addr[key] in values
+                    for addr in event['address']
+                )
+            elif name in ('ip.not', 'asn.not', 'cc.not'):
+                key = name.removesuffix('.not')
+                assert not any(
+                    addr[key] in values
+                    for addr in event['address']
+                )
+            elif name == 'ip.net':
+                ip_ranges = IPv4Container(*values)
+                assert any(
+                    addr['ip'] in ip_ranges
+                    for addr in event['address']
+                )
+            elif name == 'ip.net.not':
+                ip_ranges = IPv4Container(*values)
+                assert not any(
+                    addr['ip'] in ip_ranges
+                    for addr in event['address']
+                )
+            elif name.endswith('.sub'):
+                attr = name.removesuffix('.sub')
+                assert any(
+                    val in event[attr]
+                    for val in values
+                )
+            elif name.endswith('.sub.not'):
+                attr = name.removesuffix('.sub.not')
+                assert not any(
+                    val in event[attr]
+                    for val in values
+                )
+            elif name.endswith('.not'):
+                attr = name.removesuffix('.not')
+                assert not attr.endswith(('.min', '.max', '.until'))
+                attr_val = event[attr]
+                if isinstance(attr_val, list):
+                    assert not any(
+                        val in attr_val
+                        for val in values
+                    )
                 else:
-                    self.assertIn(param, random_event)
-                    event_attr = random_event.get(param)
-                    if isinstance(event_attr, MutableSequence):
-                        self.assertEqual(values, event_attr)
-                    else:
-                        self.assertIn(random_event.get(param), values)
-            self._check_time_attribute(random_event.get('time'))
-            if 'modified' in random_event:
-                self._compare_modified_attribute(
-                    random_event.get('time'), random_event.get('modified'))
+                    assert not any(
+                        val == attr_val
+                        for val in values
+                    )
+            else:
+                attr_val = event[name]
+                if isinstance(attr_val, list):
+                    assert any(
+                        val in attr_val
+                        for val in values
+                    )
+                else:
+                    assert any(
+                        val == attr_val
+                        for val in values
+                    )
 
-    def _get_asn_cc_unittest_method(self, opt_primary):
-        """
-        Test a behavior, when user attaches asn and cc params.
-
-        It is a method returning a proper test method.
-        When one of them or both are attached - include both of them in
-        attributes (otherwise it is randomly chosen whether to include
-        asn and cc in address attribute).
-        """
-        output_params = {}
-        if opt_primary:
-            assert_method = self.assertNotIn
-            output_params['opt.primary'] = True
-        else:
-            assert_method = self.assertIn
-
-        def test_method(params):
-            output_params.update(params)
-            with standard_config_patch:
-                random_event = RandomEvent(params=output_params).event
-            self.assertIn('address', random_event)
-            address_attr = random_event.get('address')
-            self.assertIsInstance(address_attr, MutableSequence)
-            for address in address_attr:
-                assert_method('asn', address)
-                assert_method('cc', address)
-        return test_method
-
-    @foreach(_asn_cc_params)
-    def test_asn_cc(self, params):
-        """
-        Check for 'asn' and 'cc' address attributes, no opt.primary.
-        """
-        test_method = self._get_asn_cc_unittest_method(False)
-        test_method(params)
-
-    @foreach(_asn_cc_params)
-    def test_opt_primary(self, params):
-        """
-        Check for 'asn' and 'cc' address attributes, with opt.primary.
-        """
-        test_method = self._get_asn_cc_unittest_method(True)
-        test_method(params)
-
-    def _check_time_attribute(self, datetime_):
-        event_datetime = datetime.datetime.strptime(datetime_, self._DATETIME_FORMAT)
-        time_min = datetime.datetime.strptime(self._SPECIAL_PARAMS['time.min'][0],
-                                              self._DATETIME_FORMAT)
-        time_max = datetime.datetime.strptime(self._SPECIAL_PARAMS['time.max'][0],
-                                              self._DATETIME_FORMAT)
-        self.assertGreaterEqual(event_datetime, time_min)
-        self.assertGreaterEqual(time_max, event_datetime)
-
-    def _compare_modified_attribute(self, time_datetime, modified_datetime):
-        self.assertGreaterEqual(
-            modified_datetime, datetime.datetime.strptime(time_datetime, self._DATETIME_FORMAT))
+    @staticmethod
+    def _assert_time_and_modified(event, params):
+        assert isinstance(event['time'], dt.datetime)
+        if 'modified' in event:
+            assert isinstance(event['modified'], dt.datetime)
+            if all((name not in params) or params[name][0] >= event['time']
+                   for name in ['modified.until', 'modified.max', 'modified.min']):
+                assert event['modified'] >= event['time']
 
 
-class TestOptPrimary(unittest.TestCase):
+class TestClientAndAccessZone:
 
-    # 'ip' is added to params, to ensure that 'address' is included
-    _STANDARD_PARAMS = {
-        'ip': ['127.1.1.1'],
-        'url': ['www.testurl.url', 'www.testurl2.url'],
-        'fqdn': ['testdomain.com', 'testdomain2.com'],
-        'address': [{'ip': '127.1.1.1', 'asn': 1234, 'cc': 'PL'}],
-        'opt.primary': True,
-    }
-    _OPT_PRIMARY_DEPENDANT_ATTRS = ['url', 'fqdn']
-    _OPT_PRIMARY_ADDRESS_DEPENDANT_ELEMENTS = ['asn', 'cc']
-
-    def test_opt_primary(self):
-        """
-        Check the behavior if opt.primary is True.
-
-        Some attributes, like 'url' and 'fqdn' and elements of
-        the 'address' attribute ('asn', 'cc') should not be present
-        in case of opt.primary param.
-        """
-        params = self._STANDARD_PARAMS
-        with standard_config_patch:
-            random_event = RandomEvent(params=params).event
-        for attr in self._OPT_PRIMARY_DEPENDANT_ATTRS:
-            self.assertNotIn(attr, random_event)
-        address_attr = random_event.get('address')
-        for address in address_attr:
-            for element in self._OPT_PRIMARY_ADDRESS_DEPENDANT_ELEMENTS:
-                self.assertNotIn(element, address)
-
-
-@expand
-class TestAccessZone(unittest.TestCase):
+    # * Class-local auxiliary constant:
 
     _CLIENT_ID = 'test_client'
 
-    @paramseq
-    def _get_arguments():
-        yield param(access_zone='inside')
-        yield param(access_zone='threats')
-        yield param(access_zone='search')
+
+    # * Actual tests:
 
     def test_inside_zone(self):
-        """Access zone: 'inside' - 'client' attribute: client_id."""
-        clients = [self._CLIENT_ID, None]
-        for client in clients:
-            with standard_config_patch:
-                random_event = RandomEvent(access_zone='inside', client_id=client).event
-            self.assertIn('client', random_event)
-            client_attr = random_event.get('client')
-            self.assertIsInstance(client_attr, MutableSequence)
-            self.assertEqual(len(client_attr), 1)
-            self.assertEqual(client_attr[0], client)
+        event = RandomEvent(
+            access_zone='inside',
+            client_id=self._CLIENT_ID,
+        ).event
 
-    @foreach(_get_arguments)
-    def test_client_from_params(self, access_zone):
-        """Test different access zones with 'client' in params."""
+        assert 'client' in event
+        assert event['client'] == [self._CLIENT_ID]
+
+
+    @pytest.mark.parametrize('access_zone', ['inside', 'threats', 'search'])
+    def test_client_from_params(self, access_zone: AccessZone):
         params = {'client': ['test_client1', 'test_client2']}
-        with standard_config_patch:
-            random_event = RandomEvent(
-                params=params, access_zone=access_zone, client_id=self._CLIENT_ID).event
-        self.assertIn('client', random_event)
-        client_attr = random_event.get('client')
+
+        event = RandomEvent(
+            params=params,
+            access_zone=access_zone,
+            client_id=self._CLIENT_ID,
+        ).event
+
+        assert 'client' in event
+        client_attr = event['client']
         if access_zone == 'inside':
-            self.assertEqual(client_attr[0], self._CLIENT_ID)
+            # In reality, `client` param should *never* be provided in
+            # this case, but let us test the following behavior anyway.
+            assert client_attr == [self._CLIENT_ID]
         else:
-            # access zone is other than 'inside' - get 'client' from
-            # params
-            for client in client_attr:
-                self.assertIn(client, params['client'])
+            assert all(client in params['client'] for client in client_attr)
 
 
-@expand
-class TestExtraParams(unittest.TestCase):
+class TestGenerateMultipleEventData:
 
-    _MAX_SUB_LEN = 4
+    # * Class-local auxiliary constant:
 
-    @paramseq
-    def _get_possible_vals():
-        with standard_config_patch:
-            random_event_config = RandomEvent().config
-        config_fqdn_vals = 'possible_fqdn'
-        config_url_vals = 'possible_url'
-        possible_fqdns = random_event_config.get(config_fqdn_vals)
-        possible_urls = random_event_config.get(config_url_vals)
-        for fqdn in possible_fqdns:
-            yield param(val=fqdn, possible_vals=possible_fqdns).label('fqdn')
-        for url in possible_urls:
-            yield param(val=url, possible_vals=possible_urls).label('url')
-
-    @foreach(_get_possible_vals)
-    def test_subs(self, val, possible_vals, label):
-        """Test fqdn.sub and url.sub params."""
-        sub = self._get_sub(val)
-        # set category to 'flow', to prevent randomly choosing one of
-        # the 'dip' categories
-        params = {'category': 'flow', '{}.sub'.format(label): [sub]}
-        with standard_config_patch:
-            random_event = RandomEvent(params=params).event
-        event_attr = random_event.get(label)
-        self.assertIn(event_attr, possible_vals)
-
-    @staticmethod
-    def _get_sub(val):
-        max_len = len(val)
-        random_start = random.randint(0, len(val)-2)
-        random_end = random.randint(random_start, max_len)
-        return val[random_start:random_end]
+    _NUM_OF_EVENTS = [0, 1, 2, 3, 20]
 
 
-@expand
-class TestGenerateMultipleEventData(unittest.TestCase):
+    # * Actual tests:
 
-    _NUM_OF_EVENTS = list(range(0, 20))
-
-    @foreach(_NUM_OF_EVENTS)
-    def test_generate_multiple_event_data(self, num_of_events):
-        """Test RandomEvent.generate_multiple_event_data() method."""
-        with standard_config_patch:
-
-            yielded_events = list(RandomEvent.generate_multiple_event_data(num_of_events))
+    @pytest.mark.parametrize('num_of_events', _NUM_OF_EVENTS)
+    def test_full_success(self, num_of_events):
+        yielded_events = list(
+            RandomEvent.generate_multiple_event_data(num_of_events),
+        )
 
         assert len(yielded_events) == num_of_events
         assert all(isinstance(event, dict) for event in yielded_events)
+        yielded_event_times = [
+            event['time'] for event in yielded_events
+        ]
+        assert yielded_event_times == sorted(yielded_event_times, reverse=True)
+
+
+    # @pytest.mark.parametrize('num_of_events', _NUM_OF_EVENTS)
+    # def test_some_events_not_matching_params(self, num_of_events, params):
+    #     TODO

@@ -126,11 +126,11 @@ encoding](https://developer.mozilla.org/en-US/docs/Web/HTTP/Headers/Transfer-Enc
 the emission of the response is just discontinued.
 
 The content of a proper response body depends on the requested *format*
-(see the [previous section](#request)). For `json`, it is a single
-*array* (in the [JSON](https://www.json.org/json-en.html) format) whose
-elements are *objects*, each of which represents a single *event*. Those
-objects' possible attributes (keys) are described in the [*Event
-Attributes*](#event-attributes) section below.
+(see the [previous section](#request)). For `json`, it is an *array* (in
+the [JSON](https://www.json.org/json-en.html) format) whose elements are
+*objects*, each of which represents a single *event*. Those objects'
+possible attributes (keys) are described in the [*Event Attributes*](#event-attributes)
+section below.
 
 If you expect large responses, we recommend using a "streamed" variant
 of `json`: the `sjson` format [^sjson] -- where the response consists of
@@ -141,7 +141,7 @@ this format is identical with plain `json`.
 
 [^sjson]: For historical reasons, we use the `sjson` abbreviation (for
 "Streamed JSON"). Nowadays, however, this format is often referred to as
-*[JSON Lines](https://jsonlines.org/)* (*aka* `jsonl`).
+*[JSON Lines](https://jsonlines.org/)*.
 
 Retrieved events are always sorted by their `time`, descendingly.
 
@@ -228,7 +228,7 @@ are noted in round brackets.
     - `ip` (*string*) **[mandatory]** IPv4 address in dot-decimal notation.
     - `cc` (*string*) Country code ([ISO
       3166-1](https://www.iso.org/iso-3166-country-codes.html) *alpha-2*).
-    - `asn` (*integer*) Autonomous system number (without "AS" prefix).
+    - `asn` (*integer*) Autonomous system number.
 - `adip` (*string*) Anonymized destination IP address in dot-decimal
   notation, with some octets replaced with `x`. The attribute does not
   apply to addresses of malicious websites.
@@ -421,6 +421,16 @@ wider search criteria:
 - `fqdn.sub` -- substring of events' `fqdn`.
 - `url.sub` -- substring of events' `url`.
 
+Each of the parameters mentioned above has also its *negated* variant; it
+narrows search results to events which have the corresponding attribute
+set to a value *not* matching the specified parameter value (or, if
+multiple values of the parameter are specified, matching *none* of them)
+as well as events which do *not* have the corresponding attribute set at
+all. Add the suffix `.not` to a parameter's name to specify its negated
+variant (e.g.: `category.not`, `dport.not`, `fqdn.not`, `fqdn.sub.now`,
+`ip.not`, `ip.net.not`). Different variants of a parameter can be
+combined (e.g.: `fqdn.sub=.example.&fqdn.sub.not=uninteresting.example.`).
+
 A special class of query parameters are those specifying *time ranges*.
 The name of each of those parameters consists of two parts:
 
@@ -500,10 +510,16 @@ multiple values* of a parameter are allowed).
 |                                  |                     |                        | `ip.net`                            |                                    |
 |                                  |                     |                        | `cc`                                |                                    |
 |                                  |                     |                        | `asn`                               |                                    |
+|                                  |                     |                        | `ip.not`                            |                                    |
+|                                  |                     |                        | `ip.net.not`                        |                                    |
+|                                  |                     |                        | `cc.not`                            |                                    |
+|                                  |                     |                        | `asn.not`                           |                                    |
 | `adip`                           | *string*            |                        | –                                   |                                    |
 | `block`                          | *boolean*           |                        | –                                   |                                    |
 | `category`                       | *string* (enum)     | mandatory              | `category`                          |                                    |
+|                                  |                     |                        | `category.not`                      |                                    |
 | `confidence`                     | *string* (enum)     | mandatory              | `confidence`                        |                                    |
+|                                  |                     |                        | `confidence.not`                    |                                    |
 | `device_id`                      | *string*            |                        | –                                   |                                    |
 | `device_model`                   | *string*            |                        | –                                   |                                    |
 | `device_type`                    | *string*            |                        | –                                   |                                    |
@@ -511,38 +527,56 @@ multiple values* of a parameter are allowed).
 | `device_version`                 | *string*            |                        | –                                   |                                    |
 | `dip`                            | *string*            |                        | –                                   |                                    |
 | `dport`                          | *integer*           |                        | `dport`                             |                                    |
+|                                  |                     |                        | `dport.not`                         |                                    |
 | `email`                          | *string*            |                        | –                                   |                                    |
 | `expires`                        | *string* (time)     | bl-entries-only        | (see: `active.*` params below)      |                                    |
 | `fqdn`                           | *string*            |                        | `fqdn`                              |                                    |
 |                                  |                     |                        | `fqdn.sub`                          |                                    |
+|                                  |                     |                        | `fqdn.not`                          |                                    |
+|                                  |                     |                        | `fqdn.sub.not`                      |                                    |
 | `iban`                           | *string*            |                        | –                                   |                                    |
 | `id`                             | *string*            | mandatory              | `id`                                |                                    |
+|                                  |                     |                        | `id.not`                            |                                    |
 | `injects`                        | *array of objects*  |                        | –                                   |                                    |
 | `long_description`               | *string*            |                        | –                                   |                                    |
 | `md5`                            | *string*            |                        | `md5`                               |                                    |
+|                                  |                     |                        | `md5.not`                           |                                    |
 | `modified`                       | *string* (time)     | mandatory              | `modified.min`                      | no&nbsp;multiple values            |
 |                                  |                     |                        | `modified.max`                      | no&nbsp;multiple values            |
 |                                  |                     |                        | `modified.until`                    | no&nbsp;multiple values            |
 | `name`                           | *string*            |                        | `name`                              |                                    |
+|                                  |                     |                        | `name.not`                          |                                    |
 | `origin`                         | *string* (enum)     |                        | `origin`                            |                                    |
+|                                  |                     |                        | `origin.not`                        |                                    |
 | `phone`                          | *string*            |                        | –                                   |                                    |
 | `product`                        | *string*/another... |                        | –                                   |                                    |
 | `proto`                          | *string* (enum)     |                        | `proto`                             |                                    |
+|                                  |                     |                        | `proto.not`                         |                                    |
 | `registrar`                      | *string*            |                        | –                                   |                                    |
 | `replaces`                       | *string*            | bl-entries-only        | `replaces`                          |                                    |
+|                                  |                     |                        | `replaces.not`                      |                                    |
 | `restriction`                    | *string* (enum)     | mandatory              | –                                   |                                    |
+|                                  |                     |                        | –                                   |                                    |
 | `sha1`                           | *string*            |                        | `sha1`                              |                                    |
+|                                  |                     |                        | `sha1.not`                          |                                    |
 | `sha256`                         | *string*            |                        | `sha256`                            |                                    |
+|                                  |                     |                        | `sha256.not`                        |                                    |
 | `source`                         | *string*            | mandatory              | `source`                            |                                    |
+|                                  |                     |                        | `source.not`                        |                                    |
 | `sport`                          | *integer*           |                        | `sport`                             |                                    |
+|                                  |                     |                        | `sport.not`                         |                                    |
 | `status`                         | *string* (enum)     | bl-entries-only        | `status`                            |                                    |
+|                                  |                     |                        | `status.not`                        |                                    |
 | `target`                         | *string*            |                        | `target`                            |                                    |
+|                                  |                     |                        | `target.not`                        |                                    |
 | `time`                           | *string* (time)     | mandatory              | `time.min`                          | mandatory, no&nbsp;multiple values |
 |                                  |                     |                        | `time.max`                          | no&nbsp;multiple values            |
 |                                  |                     |                        | `time.until`                        | no&nbsp;multiple values            |
 |                                  |                     |                        | (see also: `active.*` params below) |                                    |
 | `url`                            | *string*            |                        | `url`                               |                                    |
 |                                  |                     |                        | `url.sub`                           |                                    |
+|                                  |                     |                        | `url.not`                           |                                    |
+|                                  |                     |                        | `url.sub.not`                       |                                    |
 | `url_pattern`                    | *string*            |                        | –                                   |                                    |
 | `username`                       | *string*            |                        | –                                   |                                    |
 | `vendor`                         | *string*            |                        | –                                   |                                    |
@@ -558,6 +592,13 @@ multiple values* of a parameter are allowed).
 
 
 ## API Changelog
+
+### **4.49.0** (2026-12-31)
+
+New query parameter variant available: *negated*, with the parameter
+name  suffixed by `.not`. This applies to all existing parameters --
+excluding those specifying *time ranges* (`time.*`, `modified.*`,
+`active.*`) and global *query options* (`opt.*`).
 
 ### **4.42.0** (2026-06-03)
 

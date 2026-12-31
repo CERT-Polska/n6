@@ -1,6 +1,7 @@
-# Copyright (c) 2013-2024 NASK. All rights reserved.
+# Copyright (c) 2013-2026 NASK. All rights reserved.
 
 import json
+import linecache
 import logging
 import os
 import os.path
@@ -710,6 +711,7 @@ class _AMQPHandlerTestCaseMixin(TestCaseMixin):
 class TestAMQPHandler_cooperation_with_real_logger(_AMQPHandlerTestCaseMixin, unittest.TestCase):
 
     def setUp(self):
+        self.code_quoting_available = bool(linecache.getline(__file__, 1))
         self.pika_mock = self.patch('n6lib.amqp_getters_pushers.pika')
         self.pika_mock.BasicProperties.side_effect = lambda **kwargs: kwargs
         conn_mock = self.pika_mock.BlockingConnection.return_value = MagicMock()
@@ -821,10 +823,12 @@ class TestAMQPHandler_cooperation_with_real_logger(_AMQPHandlerTestCaseMixin, un
             kwargs2_body['formatted_call_stack'],
             r'^Stack \(most recent call last\):\n  File',
         )
-        self.assertEqual(
-            kwargs2_body['formatted_call_stack'].splitlines()[-1],
-            r"    self.logger.error('Oh! Error:', exc_info=True)",
-        )
+        if self.code_quoting_available:
+            self.assertEqual(
+                kwargs2_body['formatted_call_stack'].splitlines()[-1],
+                r"    self.logger.error('Oh! Error:', exc_info=True)",
+                msg=f"{kwargs2_body['formatted_call_stack']=}",
+            )
         self.assertEqual(kwargs2['properties'], dict(
             content_type='application/json',
             delivery_mode=1,
@@ -845,10 +849,12 @@ class TestAMQPHandler_cooperation_with_real_logger(_AMQPHandlerTestCaseMixin, un
             kwargs3_body['formatted_call_stack'],
             r'^Stack \(most recent call last\):\n  File',
         )
-        self.assertEqual(
-            kwargs3_body['formatted_call_stack'].splitlines()[-1],
-            r"    self.logger.info('Oh! Stack info provided:', stack_info=True)",
-        )
+        if self.code_quoting_available:
+            self.assertEqual(
+                kwargs3_body['formatted_call_stack'].splitlines()[-1],
+                r"    self.logger.info('Oh! Stack info provided:', stack_info=True)",
+                msg=f"{kwargs3_body['formatted_call_stack']=}",
+            )
         self.assertEqual(kwargs3['properties'], dict(
             content_type='application/json',
             delivery_mode=1,

@@ -1,4 +1,4 @@
-# Copyright (c) 2025 NASK. All rights reserved.
+# Copyright (c) 2025-2026 NASK. All rights reserved.
 
 """
 This is the *n6*'s *[Invoke](https://www.pyinvoke.org/) tasks* file.
@@ -10,7 +10,7 @@ e.g., by executing:
     cd n6  # <- your local *n6* source code directory
     python3.11 -m venv my-n6-venv
     source my-n6-venv/bin/activate
-    ./do_setup.py -U -u --dev all
+    ./do_setup.py -U --dev all
 
 Then you can list the available tasks by executing the command:
 
@@ -100,6 +100,10 @@ ALL_BONUS_COMPANIONS_REQUIREMENTS_DIRNAME_GLOB_PATTERN = (
     do_setup.ALL_BONUS_COMPANIONS_REQUIREMENTS_DIRNAME_GLOB_PATTERN
 )
 ALL_REQUIREMENTS_FILENAME = do_setup.ALL_REQUIREMENTS_FILENAME
+PIP_REQUIREMENTS_IN_FILENAME = do_setup.PIP_REQUIREMENTS_IN_FILENAME
+PIP_REQUIREMENTS_FILENAME = do_setup.PIP_REQUIREMENTS_FILENAME
+UV_REQUIREMENTS_IN_FILENAME = do_setup.UV_REQUIREMENTS_IN_FILENAME
+UV_REQUIREMENTS_FILENAME = do_setup.UV_REQUIREMENTS_FILENAME
 MANUAL_CONSTRAINTS_FILENAME = do_setup.MANUAL_CONSTRAINTS_FILENAME
 PYPROJECT_FILENAME = do_setup.PYPROJECT_FILENAME
 
@@ -339,9 +343,10 @@ def regen_requirements(
     """
     _info_on_venv_detection(c)
 
-    explicit_upgrade_req_spec_and_name_pairs: Sequence[tuple[str, NormalizedName]] = list(
-        _generate_explicit_upgrade_req_spec_and_name_pairs(upgrade_package),
-    )
+    (explicit_upgrade_req_spec_and_name_pairs,
+     explicit_pip_upgrade_req_spec,
+     explicit_uv_upgrade_req_spec) = _get_upgrade_specifications(upgrade_package)
+
     all_core_requirements_dir = PosixPath(ALL_CORE_REQUIREMENTS_DIRNAME)
     all_bc_requirements_dir = _get_all_bc_requirements_dir_or_none()
 
@@ -386,13 +391,46 @@ def regen_requirements(
                 if core_input_deps_file_path in core_input_deps_paths:
                     _compile_requirements_file_for_n6_pkg_and_kind(
                         c,
-                        target_file_path=core_target_file_path,
                         n6_pkg_input_deps_path=core_input_deps_file_path,
                         constraint_paths=[
                             all_core_requirements_path,
+                            # The following one should be redundant, but just in case...
+                            all_core_requirements_dir / MANUAL_CONSTRAINTS_FILENAME,
                         ],
+                        target_file_path=core_target_file_path,
                     )
                     compiled_n6_package_requirements_file_paths.add(core_target_file_path)
+
+        # * For `uv`:
+
+        uv_requirements_path = all_core_requirements_dir / UV_REQUIREMENTS_FILENAME
+        _compile_requirements_file_just_for_uv_or_pip(
+            c,
+            upgrade,
+            explicit_uv_upgrade_req_spec,
+            input_deps_path=all_core_requirements_dir / UV_REQUIREMENTS_IN_FILENAME,
+            constraint_paths=[
+                all_core_requirements_dir / MANUAL_CONSTRAINTS_FILENAME,
+                all_core_requirements_path,
+            ],
+            target_file_path=uv_requirements_path,
+        )
+
+        # * For `pip`:
+
+        pip_requirements_path = all_core_requirements_dir / PIP_REQUIREMENTS_FILENAME
+        _compile_requirements_file_just_for_uv_or_pip(
+            c,
+            upgrade,
+            explicit_pip_upgrade_req_spec,
+            input_deps_path=all_core_requirements_dir / PIP_REQUIREMENTS_IN_FILENAME,
+            constraint_paths=[
+                all_core_requirements_dir / MANUAL_CONSTRAINTS_FILENAME,
+                all_core_requirements_path,
+                uv_requirements_path,
+            ],
+            target_file_path=pip_requirements_path,
+        )
 
         # * For n6 *bonus companion* packages (if any):
 
@@ -407,8 +445,11 @@ def regen_requirements(
                 all_external_req_names=_get_all_external_req_names(only_bc=True),
                 input_deps_paths=sorted(bc_input_deps_paths),
                 constraint_paths=[
-                    all_core_requirements_path,
                     all_bc_requirements_dir / MANUAL_CONSTRAINTS_FILENAME,
+                    all_core_requirements_dir / MANUAL_CONSTRAINTS_FILENAME,
+                    all_core_requirements_path,
+                    uv_requirements_path,
+                    pip_requirements_path,
                 ],
                 target_file_path=all_bc_requirements_path,
             )
@@ -421,12 +462,17 @@ def regen_requirements(
                     if bc_input_deps_file_path in bc_input_deps_paths:
                         _compile_requirements_file_for_n6_pkg_and_kind(
                             c,
-                            target_file_path=bc_target_file_path,
                             n6_pkg_input_deps_path=bc_input_deps_file_path,
                             constraint_paths=[
-                                all_core_requirements_path,
                                 all_bc_requirements_path,
+                                # The following ones should be redundant, but just in case...
+                                all_bc_requirements_dir / MANUAL_CONSTRAINTS_FILENAME,
+                                all_core_requirements_dir / MANUAL_CONSTRAINTS_FILENAME,
+                                all_core_requirements_path,
+                                uv_requirements_path,
+                                pip_requirements_path,
                             ],
+                            target_file_path=bc_target_file_path,
                         )
                         compiled_n6_package_requirements_file_paths.add(bc_target_file_path)
 
@@ -456,11 +502,13 @@ def sync_dev(
     """
     Update venv to reflect requirements and install *n6*, in 'dev' manner
 
-    (under the hood, the 'uv pip sync' command is used to adequately
-    [un]install and/or {up,down}grade dependencies, including the 'dev'
-    ones, to make them accordant with the contents of the suitable
-    `requirements*.txt` files; then all *n6* packages are installed,
-    using 'uv pip install', in the "editable" mode; all this is done
+    (under the hood: first, the 'do_setup.py ""' command is executed to
+    adequately [re]install and/or {up,down}grade 'pip' and 'uv'; then,
+    the 'uv pip sync' command is used to adequately [un]install and/or
+    {up,down}grade dependencies, including the 'dev' ones, to make them
+    accordant with the contents of the suitable `requirements*.txt`
+    files; finally, all *n6* packages are installed, by executing the
+    'uv pip install' command, in the "editable" mode; all this is done
     in the currently used venv).
 
     The point of this task is developer convenience. The task should not
@@ -474,8 +522,8 @@ def sync_dev(
     quo = _make_commandline_arg_quoter(c)
 
     all_requirements_dirs = [PosixPath(ALL_CORE_REQUIREMENTS_DIRNAME)]
-    if all_bc_requiements_dir := _get_all_bc_requirements_dir_or_none():
-        all_requirements_dirs.append(all_bc_requiements_dir)
+    if all_bc_requirements_dir := _get_all_bc_requirements_dir_or_none():
+        all_requirements_dirs.append(all_bc_requirements_dir)
 
     with _top_dir_as_cwd(c):
         constraint_opts_part = ' '.join(
@@ -502,6 +550,14 @@ def sync_dev(
         editable_opts_part = ' '.join(
             f"-e {quo(f'{n6_pkg_dirname}[{EXTRA_DEV}]')}"
             for n6_pkg_dirname in _list_n6_package_dirnames()
+        )
+
+        _intent(
+            "[re]install/{up,down}grade 'pip' and 'uv', as needed",
+        )
+        c.run(
+            f'{quo(_python_exe_path())} do_setup.py ""',
+            pty=True,
         )
 
         _intent(
@@ -673,9 +729,43 @@ def _save_enriched_venv_script_content(
 # `compile_requirements()`-and-`sync_dev()`-related helpers
 
 
-def _generate_explicit_upgrade_req_spec_and_name_pairs(
+def _get_upgrade_specifications(upgrade_package: Sequence[str]) -> tuple[
+    Sequence[tuple[str, NormalizedName]],
+    str | None,
+    str | None,
+]:
+    explicit_upgrade_req_spec_and_name_pairs = []
+    explicit_pip_upgrade_req_spec = None
+    explicit_uv_upgrade_req_spec = None
+    if not (_get_all_external_req_names().isdisjoint({'pip', 'uv'})):
+        # (This limitation makes our code a bit simpler.
+        # In the future, it can be lifted if necessary.)
+        _error(
+            "Currently, using 'pip' or 'uv' as an explicit requirement "
+            "of an *n6* package is unsupported (if it is really needed, "
+            "our `tasks.py` needs to be modified to accommodate it...)."
+        )
+    for req_spec, req_name in _generate_all_explicit_upgrade_req_spec_and_name_pairs(
+        upgrade_package,
+    ):
+        match req_name:
+            case 'pip':
+                explicit_pip_upgrade_req_spec = req_spec
+            case 'uv':
+                explicit_uv_upgrade_req_spec = req_spec
+            case _:
+                explicit_upgrade_req_spec_and_name_pairs.append((req_spec, req_name))
+    return (
+        explicit_upgrade_req_spec_and_name_pairs,
+        explicit_pip_upgrade_req_spec,
+        explicit_uv_upgrade_req_spec,
+    )
+
+
+def _generate_all_explicit_upgrade_req_spec_and_name_pairs(
     upgrade_package: Sequence[str],
 ) -> Iterator[tuple[str, NormalizedName]]:
+    yielded_req_names = set()
     for req_spec in upgrade_package:
         try:
             req_name = _get_req_normalized_name(req_spec)
@@ -683,6 +773,8 @@ def _generate_explicit_upgrade_req_spec_and_name_pairs(
                 raise ValueError(
                     'n6 packages cannot be passed to `--upgrade-package`',
                 )
+            if req_name in yielded_req_names:
+                raise ValueError(f'duplicate package name: {req_name!a}')
         except ValueError as exc:
             _error(
                 f"A problem with `--upgrade-package={req_spec!a}` ({exc}).",
@@ -690,6 +782,7 @@ def _generate_explicit_upgrade_req_spec_and_name_pairs(
                 exc=exc,
             )
         yield req_spec, req_name
+        yielded_req_names.add(req_name)
 
 
 def _get_all_bc_requirements_dir_or_none() -> PosixPath | None:
@@ -1018,10 +1111,12 @@ def _compile_all_requirements_file(
 def _compile_requirements_file_for_n6_pkg_and_kind(
     c: Context,
     *,
-    target_file_path: PosixPath,
     n6_pkg_input_deps_path: PosixPath,
     constraint_paths: Sequence[PosixPath],
+    target_file_path: PosixPath,
 ) -> None:
+    assert not target_file_path.is_absolute()
+    assert not n6_pkg_input_deps_path.is_absolute()
     assert not any(p.is_absolute() for p in constraint_paths)
 
     quo = _make_commandline_arg_quoter(c)
@@ -1044,6 +1139,58 @@ def _compile_requirements_file_for_n6_pkg_and_kind(
         _format_compile_requirements_success_msg(
             target_file_path,
             created=(not target_already_existed),
+            constraint_paths=constraint_paths,
+        ),
+    )
+
+
+def _compile_requirements_file_just_for_uv_or_pip(
+    c: Context,
+    upgrade: bool,
+    explicit_upgrade_req_spec: str | None,
+    *,
+    input_deps_path: PosixPath,
+    constraint_paths: Sequence[PosixPath],
+    target_file_path: PosixPath,
+) -> None:
+    assert not target_file_path.is_absolute()
+    assert not input_deps_path.is_absolute()
+    assert not any(p.is_absolute() for p in constraint_paths)
+
+    quo = _make_commandline_arg_quoter(c)
+    upgrade_req_specs = (
+        [] if explicit_upgrade_req_spec is None
+        else [explicit_upgrade_req_spec]
+    )
+    upgrade_opts_part = ' '.join(
+        _generate_upgrade_opts(
+            c,
+            upgrade=upgrade,
+            upgrade_req_specs=upgrade_req_specs,
+        ),
+    )
+    constraint_opts_part = ' '.join(
+        _generate_constraint_opts(
+            c,
+            constraint_paths,
+        ),
+    )
+    target_already_existed = _does_file_exist(target_file_path)
+
+    _do_compile_requirements(
+        c,
+        target_file_path,
+        upgrade_opts_part=upgrade_opts_part,
+        constraint_opts_part=constraint_opts_part,
+        input_deps_paths_part=quo(input_deps_path),
+    )
+    _success(
+        c,
+        _format_compile_requirements_success_msg(
+            target_file_path,
+            created=(not target_already_existed),
+            upgrade=upgrade,
+            upgrade_req_specs=upgrade_req_specs,
             constraint_paths=constraint_paths,
         ),
     )

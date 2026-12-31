@@ -821,7 +821,7 @@ class _ModelInstanceWrapper:
         return attr_name
 
     def _iter_all_attr_name_state_pairs(self):
-        # type: () -> Iterator[String, AttributeState]
+        # type: () -> Iterator[Tuple[String, AttributeState]]
         instance_state = inspect(self._model_instance)
         assert isinstance(instance_state, InstanceState)
         for attr_state in instance_state.attrs:

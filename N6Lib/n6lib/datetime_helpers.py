@@ -1,12 +1,22 @@
-# Copyright (c) 2013-2021 NASK. All rights reserved.
+# Copyright (c) 2013-2026 NASK. All rights reserved.
 
+from __future__ import annotations
+
+import datetime as _dt
 import enum
+import random
+from dataclasses import dataclass
+from typing import (
+    Final,
+    overload,
+)
 
 from dateutil.tz import (
     datetime_ambiguous,
     datetime_exists,
     gettz,
 )
+from typing_extensions import Self
 
 from n6lib.unit_test_helpers import run_module_doctests
 from n6sdk.datetime_helpers import *   # <- for convenience and backward-compatibility
@@ -35,6 +45,7 @@ __all__ = [
     'TIME_DELTA_ONE_SECOND',
     'TIME_DELTA_ONE_MILLISECOND',
     'TIME_DELTA_ONE_MICROSECOND',
+    'DateTimeRange',
     'ProblematicTimeValueError',
     'ReactionToProblematicTime',
     'datetime_with_tz_to_utc',
@@ -43,14 +54,14 @@ __all__ = [
 ]
 
 
-TIME_DELTA_ZERO = datetime.timedelta()
+TIME_DELTA_ZERO = _dt.timedelta()
 
-TIME_DELTA_ONE_DAY = datetime.timedelta(days=1)
-TIME_DELTA_ONE_HOUR = datetime.timedelta(hours=1)
-TIME_DELTA_ONE_MINUTE = datetime.timedelta(minutes=1)
-TIME_DELTA_ONE_SECOND = datetime.timedelta(seconds=1)
-TIME_DELTA_ONE_MILLISECOND = datetime.timedelta(milliseconds=1)
-TIME_DELTA_ONE_MICROSECOND = datetime.timedelta(microseconds=1)
+TIME_DELTA_ONE_DAY = _dt.timedelta(days=1)
+TIME_DELTA_ONE_HOUR = _dt.timedelta(hours=1)
+TIME_DELTA_ONE_MINUTE = _dt.timedelta(minutes=1)
+TIME_DELTA_ONE_SECOND = _dt.timedelta(seconds=1)
+TIME_DELTA_ONE_MILLISECOND = _dt.timedelta(milliseconds=1)
+TIME_DELTA_ONE_MICROSECOND = _dt.timedelta(microseconds=1)
 
 
 class ProblematicTimeValueError(ValueError):
@@ -67,10 +78,16 @@ class ReactionToProblematicTime(enum.Enum):
     RAISE_ERROR = 4
 
 
-def datetime_with_tz_to_utc(dt,
-                            tz=None,
-                            on_ambiguous_time=ReactionToProblematicTime.PICK_THE_LATER,
-                            on_non_existent_time=ReactionToProblematicTime.RAISE_ERROR):
+def datetime_with_tz_to_utc(
+    dt: _dt.datetime | str,
+    tz: _dt.tzinfo | str | None = None,
+    on_ambiguous_time: ReactionToProblematicTime = (
+        ReactionToProblematicTime.PICK_THE_LATER
+    ),
+    on_non_existent_time: ReactionToProblematicTime = (
+        ReactionToProblematicTime.RAISE_ERROR
+    ),
+) -> _dt.datetime:
     """
     Convert a date+time, interpreted in the context of a certain time
     zone (obligatorily specified), to the UTC time zone. The result of
@@ -92,7 +109,7 @@ def datetime_with_tz_to_utc(dt,
 
     Args/kwargs:
 
-        `dt` (a `datetime.datetime` or `str`):
+        `dt`:
             The date+time to be converted.
 
             **If** the `tz` argument (see below) is also specified (and
@@ -111,15 +128,15 @@ def datetime_with_tz_to_utc(dt,
               (or is `None`); **otherwise** the string *must not* include
               the time zone part.
 
-        `tz` (a `datetime.tzinfo` or `str`, or `None`):
+        `tz`:
             Must be left unspecified (or set to `None`) **if** `dt` (see
             above) is either an *aware* `datetime.datetime` or a string
             being *ISO-8601*-compliant date+time representation that
             includes the time zone (offset) part.
 
-            **Otherwise** -- that is, if `dt` does not include the time
-            zone information -- it is `tz` that must provide that
-            information; if so, then `tz` should be:
+            **Otherwise** -- that is, if `dt` does not include time zone
+            information -- it is `tz` that must provide that information;
+            if so, `tz` should be:
 
             * *either* an instance of any concrete subclass of the
               `datetime.tzinfo` abstract base class (e.g., an instance
@@ -132,7 +149,7 @@ def datetime_with_tz_to_utc(dt,
               sets of recognized names may vary across systems (see:
               https://dateutil.readthedocs.io/en/stable/tz.html#dateutil.tz.gettz).
 
-        `on_ambiguous_time` (a `ReactionToProblematicTime` enum value):
+        `on_ambiguous_time`:
             Specifies what to do if `dt` represents a date+time that is
             ambiguous because of daylight saving time (DST) intricacies
             (namely, of transition from "summer time" to "winter time").
@@ -163,7 +180,7 @@ def datetime_with_tz_to_utc(dt,
               face of such an ambiguity (*not* a recommended reaction
               because an *ambiguous* date+time is still a valid datum).
 
-        `on_non_existent_time` (a `ReactionToProblematicTime` enum value):
+        `on_non_existent_time`:
             Specifies what to do if `dt` represents a date+time that
             *does not exist* in the specified time zone because of
             daylight saving time (DST) intricacies (namely, of
@@ -240,8 +257,9 @@ def datetime_with_tz_to_utc(dt,
 
     Let the examples speak...
 
-    >>> mk_dt = datetime.datetime
+    >>> import datetime
     >>> from dateutil.tz import gettz
+    >>> mk_dt = datetime.datetime
     >>> datetime_with_tz_to_utc(mk_dt(2020, 9, 20, 6, 5),                     # CEST (*with* DST)
     ...                         'Europe/Warsaw')
     datetime.datetime(2020, 9, 20, 4, 5)
@@ -595,7 +613,7 @@ def datetime_with_tz_to_utc(dt,
     return dt - utc_offset
 
 
-def date_to_datetime(date):
+def date_to_datetime(date: _dt.date) -> _dt.datetime:
     """
     Convert a `datetime.date` to a `datetime.datetime`, assuming time 00:00.
 
@@ -621,12 +639,12 @@ def date_to_datetime(date):
     ***
 
     Invalid inputs' type will raise a TypeError exception.
-    >>> date_to_datetime('2020,11,24')                                      # doctest: +IGNORE_EXCEPTION_DETAIL
+    >>> date_to_datetime('2020,11,24')  # type: ignore  # doctest: +IGNORE_EXCEPTION_DETAIL
     Traceback (most recent call last):
     ...
     TypeError: combine() argument 1 must be datetime.date, not ...
 
-    >>> date_to_datetime(2020-11-24)                                        # doctest: +IGNORE_EXCEPTION_DETAIL
+    >>> date_to_datetime(2020-11-24)    # type: ignore  # doctest: +IGNORE_EXCEPTION_DETAIL
     Traceback (most recent call last):
     ...
     TypeError: combine() argument 1 must be datetime.date, not ...
@@ -634,16 +652,19 @@ def date_to_datetime(date):
     ***
 
     A date that is out of range will also raise an exception (ValueError).
-    >>> date_to_datetime(date_form(2020,14,24))                             # doctest: +IGNORE_EXCEPTION_DETAIL
+    >>> date_to_datetime(date_form(2020,14,24))         # doctest: +IGNORE_EXCEPTION_DETAIL
     Traceback (most recent call last):
     ...
     ValueError: ...
     """
 
-    return datetime.datetime.combine(date, datetime.time(0, 0))
+    return _dt.datetime.combine(date, _dt.time(0, 0))
 
 
-def parse_iso_date_to_datetime(s, prestrip=True):
+def parse_iso_date_to_datetime(
+    s: str,
+    prestrip: bool = True,
+) -> _dt.datetime:
     """
     Parse an *ISO-8601*-formatted date and convert it to a
     `datetime.datetime` instance, assuming time 00:00.
@@ -653,11 +674,11 @@ def parse_iso_date_to_datetime(s, prestrip=True):
 
     Kwargs:
         `prestrip` (default: True):
-            Whether the `strip` method should be called on the
+            Whether the `strip()` method should be called on the
             input string before performing the actual processing.
 
     Returns:
-        A `datetime.datetime` instance (a naive one).
+        A `datetime.datetime` instance (naive) with time 00:00.
 
     Raises:
         `ValueError` for invalid input.
@@ -666,8 +687,6 @@ def parse_iso_date_to_datetime(s, prestrip=True):
     'parse_iso_date()' and `date_to_datetime()` functions.
 
     Usage examples:
-
-    >>> import datetime
 
     >>> parse_iso_date_to_datetime('2020-11-25')
     datetime.datetime(2020, 11, 25, 0, 0)
@@ -726,7 +745,7 @@ def parse_iso_date_to_datetime(s, prestrip=True):
     return date_to_datetime(parse_iso_date(s, prestrip=prestrip))
 
 
-def midnight_datetime(dt):
+def midnight_datetime(dt: _dt.datetime) -> _dt.datetime:
     """
     Trim a `datetime.datetime`, so that the result's time is 00:00.
 
@@ -765,7 +784,457 @@ def midnight_datetime(dt):
     >>> midnight_datetime(dt3)
     datetime.datetime(2022, 1, 28, 0, 0, tzinfo=FixedOffsetTimezone(-60))
     """
-    return datetime.datetime.combine(dt.date(), datetime.time(0, fold=0), dt.tzinfo)
+    return _dt.datetime.combine(dt.date(), _dt.time(0, fold=0), dt.tzinfo)
+
+
+def as_utc_datetime(
+    value: _dt.datetime | str | float | int,
+    prestrip: bool = True,
+) -> _dt.datetime:
+    """
+    Convert/normalize a value to a naive `datetime.datetime` representing UTC.
+
+    Args:
+        `value`:
+            Should be:
+            * a `datetime.datetime` (either a *naive* one or with time
+              zone information; in the former case UTC is assumed), or
+            * a `str` being an *ISO-8601*-formatted *date+time* (if no
+              time zone information is included, UTC is assumed), or
+            * a `float`/`int` representing a POSIX *timestamp*.
+
+    Kwargs:
+        `prestrip` (default: True):
+            Relevant only if `value` is a string: whether the `strip()`
+            method should be called on the string before performing the
+            actual processing.
+
+    Returns:
+        A `datetime.datetime` instance which is *naive* (without time
+        zone information) representing the date+time in UTC.
+
+    Raises:
+        `ValueError` for invalid input.
+
+    The input value is processed by applying to it:
+    * 'parse_iso_datetime()' or `datetime.datetime.fromtimestamp()`
+      (whichever is applicable, if any),
+    * and then `datetime_utc_normalize()` (always).
+
+    ***
+
+    Usage examples:
+
+    >>> import datetime
+    >>> as_utc_datetime(
+    ...     datetime.datetime(2013, 6, 6, 12, 13, 57, 751219),
+    ... )
+    datetime.datetime(2013, 6, 6, 12, 13, 57, 751219)
+    >>> as_utc_datetime(
+    ...     datetime.datetime(2013, 6, 6, 14, 13, 57, 751219, tzinfo=(
+    ...         datetime.timezone(_dt.timedelta(hours=2))
+    ...     )),
+    ... )
+    datetime.datetime(2013, 6, 6, 12, 13, 57, 751219)
+    >>> parse_iso_datetime_to_utc('2013-06-06 12:13:57')
+    datetime.datetime(2013, 6, 6, 12, 13, 57)
+    >>> parse_iso_datetime_to_utc('2013-06-06 12:13:57.751219')
+    datetime.datetime(2013, 6, 6, 12, 13, 57, 751219)
+    >>> parse_iso_datetime_to_utc('2013-06-06 14:13:57.751219+02:00')
+    datetime.datetime(2013, 6, 6, 12, 13, 57, 751219)
+    >>> as_utc_datetime(1370520837)
+    datetime.datetime(2013, 6, 6, 12, 13, 57)
+    >>> as_utc_datetime(1370520837.751219)
+    datetime.datetime(2013, 6, 6, 12, 13, 57, 751219)
+    """
+    if isinstance(value, str):
+        dt = parse_iso_datetime(value, prestrip=prestrip)
+    elif isinstance(value, (float, int)):
+        dt = _dt.datetime.fromtimestamp(value, _dt.timezone.utc)
+    else:
+        dt = value
+    dt = datetime_utc_normalize(dt)
+    assert isinstance(dt, _dt.datetime)
+    assert dt.tzinfo is None
+    return dt
+
+
+@dataclass(frozen=True)
+class DateTimeRange:
+
+    """
+    A tool to conveniently test and generate `datetime.datetime` objects
+    regarding a specified time range.
+
+    The supported constructor invocation variants are:
+
+    * `DateTimeRange(min=<date+time>, max=<date+time>)`
+    * `DateTimeRange(<date+time>, <date+time>)` (same as above)
+    * `DateTimeRange(min=<date+time>)` (then `max=datetime.datetime.max`)
+    * `DateTimeRange(max=<date+time>)` (then `min=datetime.datetime.min`)
+    * `DateTimeRange()` (same as passing `min=datetime.datetime.min` and
+      `max=datetime.datetime.max`)
+
+    -- where `<date+time>` is a value that could be passed to the
+    `as_utc_datetime()` helper function (which is also provided by
+    this module), i.e.:
+
+    * a `datetime.datetime` (either a *naive* one or with time
+      zone information; in the former case UTC is assumed), or
+    * a `str` being an *ISO-8601*-formatted *date+time* (if no
+      time zone information is included, UTC is assumed), or
+    * a `float`/`int` representing a POSIX *timestamp*.
+
+    Also, instead of `<date+time>`, `None` can be given -- which
+    is then equivalent to,  respectively, `datetime.datetime.min`
+    or `datetime.datetime.max` (just like omitting the argument).
+
+    The supported operations on `DateTimeRange` instances are:
+
+    * `instance == other` → `bool`
+    * `instance != other` → `bool`
+    * `some_dict[instance]` (and any other uses as a dict key or set element)
+    * `instance.min` → `datetime.datetime` (*naive*, representing UTC)
+    * `instance.max` → `datetime.datetime` (*naive*, representing UTC)
+    * `<date+time> in instance` → `bool`
+    * `<date+time> not in instance` → `bool`
+    * `instance1 in instance2` → `bool`
+    * `instance1 not in instance2` → `bool`
+    * `instance1.overlaps(instance2)` → `bool`
+    * `instance.pick_datetime()` → `datetime.datetime` (*naive*, repr. UTC)
+    * `instance.replace(min=<date+time>)` → `DateTimeRange` (with a new `min`)
+    * `instance.replace(max=<date+time>)` → `DateTimeRange` (with a new `max`)
+    * `instance.replace()` → `DateTimeRange` (equal to the original)
+    * `instance.replace(min=<date+time>, max=<date+time>)` → `DateTimeRange`
+
+    (note that the `replace()` method creates a completely new instance,
+    *never* modifying the original one).
+
+    A bunch of examples follow...
+
+    ***
+
+    Instantiation, attributes and `repr()`:
+
+    >>> dtr = DateTimeRange(
+    ...     '2013-04-11 16:06:12.123',
+    ...     '2026-07-20 12:14:59.456789',
+    ... )
+    >>> dtr.min
+    datetime.datetime(2013, 4, 11, 16, 6, 12, 123000)
+    >>> dtr.max
+    datetime.datetime(2026, 7, 20, 12, 14, 59, 456789)
+    >>> dtr                              # doctest: +NORMALIZE_WHITESPACE
+    DateTimeRange(min=datetime.datetime(2013, 4, 11, 16, 6, 12, 123000),
+                  max=datetime.datetime(2026, 7, 20, 12, 14, 59, 456789))
+    >>> min_only = DateTimeRange(min='2013-04-11 16:06:12.123')
+    >>> min_only                         # doctest: +NORMALIZE_WHITESPACE
+    DateTimeRange(min=datetime.datetime(2013, 4, 11, 16, 6, 12, 123000),
+                  max=datetime.datetime(9999, 12, 31, 23, 59, 59, 999999))
+    >>> max_only = DateTimeRange(max='2026-07-20 12:14:59.456789')
+    >>> max_only                         # doctest: +NORMALIZE_WHITESPACE
+    DateTimeRange(min=datetime.datetime(1, 1, 1, 0, 0),
+                  max=datetime.datetime(2026, 7, 20, 12, 14, 59, 456789))
+    >>> no_min_max = DateTimeRange()
+    >>> no_min_max                       # doctest: +NORMALIZE_WHITESPACE
+    DateTimeRange(min=datetime.datetime(1, 1, 1, 0, 0),
+                  max=datetime.datetime(9999, 12, 31, 23, 59, 59, 999999))
+    >>> DateTimeRange(                               # doctest: +ELLIPSIS
+    ...     '2026-07-20 12:14:59.456789',
+    ...     '2013-04-11 16:06:12.123',
+    ... )
+    Traceback (most recent call last):
+      ...
+    ValueError: min=... greater than max=...
+
+    ***
+
+    Testing for (in)equality:
+
+    >>> import datetime
+    >>> dtr_equiv = DateTimeRange(
+    ...     min=datetime.datetime(2013, 4, 11, 16, 6, 12, 123000),
+    ...     max=timestamp_from_datetime(
+    ...         datetime.datetime(2026, 7, 20, 12, 14, 59, 456789)))
+    >>> dtr == dtr_equiv
+    True
+    >>> dtr != dtr_equiv
+    False
+    >>> dtr == DateTimeRange(
+    ...     min=datetime.datetime(2013, 4, 11, 16, 6, 12, 123001),
+    ...     max=timestamp_from_datetime(     # (just one digit ^ differs)
+    ...         datetime.datetime(2026, 7, 20, 12, 14, 59, 456789)))
+    False
+    >>> dtr == min_only
+    False
+    >>> dtr != min_only != max_only != no_min_max != dtr
+    True
+    >>> all(inst == inst
+    ...     for inst in [dtr, min_only, max_only, no_min_max])
+    True
+    >>> not any(inst != inst
+    ...         for inst in [dtr, min_only, max_only, no_min_max])
+    True
+
+    ***
+
+    Using as a key in a dictionary:
+
+    >>> di = {dtr: 1, min_only: 'spam', max_only: 3}
+    >>> di[dtr], di[min_only], di[max_only]
+    (1, 'spam', 3)
+    >>> di[no_min_max] = 'bar'
+    >>> di[min_only] = 'foo'
+    >>> di[dtr_equiv] = 42
+    >>> di[dtr], di[min_only], di[max_only]
+    (42, 'foo', 3)
+    >>> list(di.values())
+    [42, 'foo', 3, 'bar']
+
+    ***
+
+    Testing *a date+time within the range* containment:
+
+    >>> '2018-06-22 23:21:33' in dtr
+    True
+    >>> '2018-06-22 23:21:33' in min_only
+    True
+    >>> '2018-06-22 23:21:33' in max_only
+    True
+    >>> '2018-06-22 23:21:33' in no_min_max
+    True
+
+    >>> '1999-01-01 01:01:01.12346' in dtr
+    False
+    >>> '1999-01-01 01:01:01.12346' in min_only
+    False
+    >>> '1999-01-01 01:01:01.12346' in max_only
+    True
+    >>> '1999-01-01 01:01:01.12346' in no_min_max
+    True
+
+    >>> '2029-02-03T04:05:06.789' in dtr
+    False
+    >>> '2029-02-03T04:05:06.789' in min_only
+    True
+    >>> '2029-02-03T04:05:06.789' in max_only
+    False
+    >>> '2029-02-03T04:05:06.789' in no_min_max
+    True
+
+    >>> dtr.min in dtr
+    True
+    >>> (dtr.min + TIME_DELTA_ONE_MICROSECOND) in dtr
+    True
+    >>> (dtr.min - TIME_DELTA_ONE_MICROSECOND) in dtr
+    False
+
+    >>> timestamp_from_datetime(dtr.max) in dtr
+    True
+    >>> timestamp_from_datetime(dtr.max + TIME_DELTA_ONE_MICROSECOND) in dtr
+    False
+    >>> timestamp_from_datetime(dtr.max - TIME_DELTA_ONE_MICROSECOND) in dtr
+    True
+
+    ***
+
+    Testing *a range within the range* containment:
+
+    >>> DateTimeRange(dtr.min, dtr.max) in dtr
+    True
+    >>> DateTimeRange(dtr.min + TIME_DELTA_ONE_MICROSECOND, dtr.max) in dtr
+    True
+    >>> DateTimeRange(dtr.min - TIME_DELTA_ONE_MICROSECOND, dtr.max) in dtr
+    False
+    >>> DateTimeRange(dtr.min, dtr.max + TIME_DELTA_ONE_MICROSECOND) in dtr
+    False
+    >>> DateTimeRange(dtr.min, dtr.max - TIME_DELTA_ONE_MICROSECOND) in dtr
+    True
+    >>> dtr in no_min_max
+    True
+    >>> no_min_max in dtr
+    False
+    >>> all(inst in inst
+    ...     for inst in [dtr, min_only, max_only, no_min_max])
+    True
+
+    >>> dtr25 = DateTimeRange(2, 5)  # (back in January 1970...) :)
+    >>> dtr25.min
+    datetime.datetime(1970, 1, 1, 0, 0, 2)
+    >>> dtr25.max
+    datetime.datetime(1970, 1, 1, 0, 0, 5)
+    >>> all(DateTimeRange(mi, ma) in dtr25
+    ...     for mi, ma in [
+    ...         (2, 5),                  # equal to `dr25`
+    ...         (2, 4), (3, 4), (3, 5),  # contained in `dr25`
+    ...     ])
+    True
+    >>> not any(DateTimeRange(mi, ma) in dtr25
+    ...         for mi, ma in [
+    ...             (0, 1), (6, 7),      # not overlapping with `dr25`
+    ...             (0, 2), (5, 7),      # overlapping with `dr25` at edge
+    ...             (0, 3), (4, 7),      # overlapping with `dr25` in some area
+    ...             (0, 5), (2, 7), (0, 7)  # containing entire `dr25` and more
+    ...         ])
+    True
+
+    >>> (dtr in dtr25) or (dtr25 in dtr)
+    False
+    >>> dtr25 in no_min_max
+    True
+    >>> no_min_max in dtr25
+    False
+
+    ***
+
+    Testing for overlapping ranges (using `overlaps()`):
+
+    >>> all(dtr25.overlaps(DateTimeRange(mi, ma))
+    ...     and DateTimeRange(mi, ma).overlaps(dtr25)
+    ...     for mi, ma in [
+    ...         (2, 5),                  # equal to `dr25`
+    ...         (2, 4), (3, 4), (3, 5),  # contained in `dr25`
+    ...         (0, 2), (5, 7),          # overlapping with `dr25` at edge
+    ...         (0, 3), (4, 7),          # overlapping with `dr25` in some area
+    ...         (0, 5), (2, 7), (0, 7)   # containing entire `dr25` and more
+    ...     ])
+    True
+    >>> not any(DateTimeRange(mi, ma).overlaps(dtr25)
+    ...         or dtr25.overlaps(DateTimeRange(mi, ma))
+    ...         for mi, ma in [(0, 1), (6, 7)])  # not overlapping with `dr25`
+    True
+    >>> dtr.overlaps(dtr25) or dtr25.overlaps(dtr)
+    False
+    >>> dtr.overlaps(no_min_max)
+    True
+    >>> no_min_max.overlaps(dtr)
+    True
+    >>> all(inst.overlaps(inst)
+    ...     for inst in [dtr, dtr25, min_only, max_only, no_min_max])
+    True
+
+    ***
+
+    Generating a random *date+time* within the range (using
+    `pick_datetime()`):
+
+    >>> isinstance(dtr.pick_datetime(), datetime.datetime)
+    True
+    >>> random_dt_collection = [dtr.pick_datetime() for _ in range(100)]
+    >>> len(set(random_dt_collection)) >= 95  # (almost certainly: 100)
+    True
+    >>> all(dtr.min <= dt <= dtr.max for dt in random_dt_collection)
+    True
+
+    ***
+
+    Creating a more or less similar instance (using `replace()`):
+
+    >>> dtr.replace(min='2025-05-25 05:25:25')  # doctest: +NORMALIZE_WHITESPACE
+    DateTimeRange(min=datetime.datetime(2025, 5, 25, 5, 25, 25),
+                  max=datetime.datetime(2026, 7, 20, 12, 14, 59, 456789))
+    >>> dtr.replace(max='2027-07-27 07:27:27')  # doctest: +NORMALIZE_WHITESPACE
+    DateTimeRange(min=datetime.datetime(2013, 4, 11, 16, 6, 12, 123000),
+                  max=datetime.datetime(2027, 7, 27, 7, 27, 27))
+    >>> dtr.replace()                           # doctest: +NORMALIZE_WHITESPACE
+    DateTimeRange(min=datetime.datetime(2013, 4, 11, 16, 6, 12, 123000),
+                  max=datetime.datetime(2026, 7, 20, 12, 14, 59, 456789))
+    >>> dtr.replace(min='2025-05-25 05:25:25',  # doctest: +NORMALIZE_WHITESPACE
+    ...             max='2027-07-27 07:27:27')
+    DateTimeRange(min=datetime.datetime(2025, 5, 25, 5, 25, 25),
+                  max=datetime.datetime(2027, 7, 27, 7, 27, 27))
+    >>> dtr  # <- Has *never* been modified     # doctest: +NORMALIZE_WHITESPACE
+    DateTimeRange(min=datetime.datetime(2013, 4, 11, 16, 6, 12, 123000),
+                  max=datetime.datetime(2026, 7, 20, 12, 14, 59, 456789))
+    """
+
+    #
+    # Public interface
+
+    min: Final[_dt.datetime]
+    max: Final[_dt.datetime]
+
+    @overload
+    def __init__(
+        self,
+        min: _dt.datetime | str | float | int | None,
+        max: _dt.datetime | str | float | int | None,
+        /,
+    ): ...
+
+    @overload
+    def __init__(
+        self,
+        *,
+        min: _dt.datetime | str | float | int | None = None,
+        max: _dt.datetime | str | float | int | None = None,
+    ): ...
+
+    def __init__(
+        self,
+        min: _dt.datetime | str | float | int | None = None,
+        max: _dt.datetime | str | float | int | None = None,
+    ):
+        min = self._as_normalized_datetime(min, if_none=_dt.datetime.min)
+        max = self._as_normalized_datetime(max, if_none=_dt.datetime.max)
+        if min > max:
+            raise ValueError(f'{min=!a} greater than {max=!a}')
+        # Need to circumvent dataclass's `frozen=True`
+        _setattr = super().__setattr__
+        _setattr('min', min)
+        _setattr('max', max)
+
+    def __contains__(
+        self,
+        val: DateTimeRange | _dt.datetime | str | float | int,
+    ) -> bool:
+        """Check whether a *date+time* or range falls within this range."""
+        if isinstance(val, DateTimeRange):
+            utc = datetime_utc_normalize   # Just in case (if a subclass...)
+            return self.min <= utc(val.min) and utc(val.max) <= self.max
+        return self.min <= as_utc_datetime(val) <= self.max
+
+    def overlaps(self, other: DateTimeRange) -> bool:
+        """Check whether a range has any common part with this range."""
+        utc = datetime_utc_normalize   # Just in case (if a subclass...)
+        return self.min <= utc(other.max) and utc(other.min) <= self.max
+
+    def pick_datetime(self) -> _dt.datetime:
+        """Get a random *date+time* within this range."""
+        offset_max = (self.max - self.min).total_seconds()
+        offset_random = random.uniform(0, offset_max)
+        dt = self.min + _dt.timedelta(seconds=offset_random)
+        assert self.min <= dt <= self.max
+        assert dt.tzinfo is None
+        return dt
+
+    def replace(
+        self,
+        *,
+        min: _dt.datetime | str | float | int | None = None,
+        max: _dt.datetime | str | float | int | None = None,
+    ) -> Self:
+        """Get a new range based on this one, with some stuff replaced."""
+        if min is None:
+            min = self.min
+        if max is None:
+            max = self.max
+        return self.__class__(min, max)
+
+    #
+    # Internals
+
+    @staticmethod
+    def _as_normalized_datetime(
+        val: _dt.datetime | str | float | int | None,
+        if_none: _dt.datetime,
+    ) -> _dt.datetime:
+        if val is None:
+            val = if_none
+        val = as_utc_datetime(val)
+        assert isinstance(val, _dt.datetime)
+        assert val.tzinfo is None
+        return val
 
 
 if __name__ == '__main__':

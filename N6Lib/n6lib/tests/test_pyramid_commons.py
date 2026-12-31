@@ -1,10 +1,14 @@
-# Copyright (c) 2013-2025 NASK. All rights reserved.
+# Copyright (c) 2013-2026 NASK. All rights reserved.
 
 import datetime
+import hashlib
+import hmac
 import json
+import time
 import unittest
 from contextlib import contextmanager
 from functools import partial
+from types import SimpleNamespace
 # noinspection PyProtectedMember
 from unittest.mock import (
     ANY,
@@ -17,7 +21,10 @@ from unittest.mock import (
 )
 
 from jwt.exceptions import DecodeError
-from pyramid.httpexceptions import HTTPForbidden
+from pyramid.httpexceptions import (
+    HTTPConflict,
+    HTTPForbidden,
+)
 from pyramid.response import Response
 from pyramid.request import Request
 from pyramid.security import (
@@ -35,7 +42,12 @@ from unittest_expander import (
 
 import n6lib.auth_db.models as models
 from n6lib.auth_api import AuthAPI
-from n6lib.auth_db import ORG_REQUEST_STATUS_NEW
+from n6lib.auth_db import (
+    ORG_REQUEST_STATUS_NEW,
+    WEB_TOKEN_TYPE_FOR_LOGIN,
+    WEB_TOKEN_TYPE_FOR_MFA_CONFIG,
+    WEB_TOKEN_TYPE_FOR_PASSWORD_RESET,
+)
 from n6lib.auth_db.api import (
     AuthDatabaseAPIClientError,
     AuthDatabaseAPILookupError,
@@ -47,6 +59,10 @@ from n6lib.const import (
     WSGI_SSL_USER_ID_FIELD,
 )
 from n6lib.data_backend_api import N6DataBackendAPI
+from n6lib.jwt_helpers import (
+    JWT_ALGO_HMAC_SHA256,
+    jwt_encode,
+)
 from n6lib.oidc_provider_api import (
     OIDCClientSession,
     OIDCProviderAPI,
@@ -55,7 +71,10 @@ from n6lib.oidc_provider_api import (
 )
 from n6lib.pyramid_commons import (
     N6InfoView,
+    N6LoginMFAConfigConfirmView,
+    N6LoginMFAView,
     N6LoginOIDCView,
+    N6LoginView,
     N6RegistrationView,
     BaseUserAuthenticationPolicy,
     OIDCUserAuthenticationPolicy,
@@ -720,7 +739,6 @@ class TestN6InfoView(unittest.TestCase):
 
 ## TODO:
 #class TestN6InfoConfigView
-#class TestN6LoginView
 #class TestN6LogoutView
 #class ...
 
@@ -1333,6 +1351,465 @@ class TestN6LoginOIDCView(OIDCProviderPatchMixin,
             request.perform()
 
 
+#
+# Helpers related to testing the login-transaction-cookie mechanism
+#
+
+LOGIN_TOKEN_ID_EXAMPLE = '11111111-1111-4111-8111-111111111111'
+
+LOGIN_MFA_CONFIG_TOKEN_MAX_AGE = 99
+LOGIN_TOKEN_MAX_AGE = 77
+
+LOGIN_WEB_TOKEN_TYPE_TO_SETTINGS_EXAMPLE = {
+    WEB_TOKEN_TYPE_FOR_LOGIN: {
+        'server_secret': 'test-example-login-web-tokens-secret',
+        'token_max_age': LOGIN_TOKEN_MAX_AGE,
+    },
+    WEB_TOKEN_TYPE_FOR_MFA_CONFIG: {
+        'server_secret': 'test-example-mfa-config-web-tokens-secret',
+        'token_max_age': LOGIN_MFA_CONFIG_TOKEN_MAX_AGE,
+    },
+    WEB_TOKEN_TYPE_FOR_PASSWORD_RESET: {
+        'server_secret': 'test-example-password-reset-web-tokens-secret',
+        'token_max_age': 111,
+    },
+}
+
+LOGIN_TRANSACTION_COOKIE_SALT_EXAMPLE = 'test-example-login-transaction-cookie-salt'
+
+LOGIN_PSEUDO_TOKENS_SERVER_SECRET_EXAMPLE = 'test-example-pseudo-tokens-secret'
+
+LOGIN_VIEW_TEST_SETTINGS = {
+    'web_tokens.token_type_to_settings': repr(
+        LOGIN_WEB_TOKEN_TYPE_TO_SETTINGS_EXAMPLE),
+    'web_tokens.server_secret_for_pseudo_tokens': LOGIN_PSEUDO_TOKENS_SERVER_SECRET_EXAMPLE,
+    'mfa.server_secret': 'test-example-mfa-secret',
+    'mfa.issuer_name': 'N6 Test Portal',
+    'portal_frontend_properties.base_url': 'https://n6-portal.example.test',
+    'login_transaction.cookie_name': 'login_txn',
+    'login_transaction.cookie_salt': LOGIN_TRANSACTION_COOKIE_SALT_EXAMPLE,
+    'login_transaction.cookie_path': '/',
+    'login_transaction.cookie_secure': 'true',
+    'login_transaction.cookie_samesite_strict': 'false',
+}
+
+
+def make_portal_auth_related_view_testing_kwargs():
+    mock_pyramid_configurator = Mock()
+    mock_pyramid_configurator.registry.settings = LOGIN_VIEW_TEST_SETTINGS
+    return dict(resource_id='mock_resource_id',
+                pyramid_configurator=mock_pyramid_configurator)
+
+
+def expected_login_transaction_cookie_value(token_id, token_type):
+    server_secret = LOGIN_WEB_TOKEN_TYPE_TO_SETTINGS_EXAMPLE[
+        token_type]['server_secret']
+    message = '|'.join((LOGIN_TRANSACTION_COOKIE_SALT_EXAMPLE,
+                        token_type,
+                        token_id)).encode('utf-8')
+    return hmac.new(server_secret.encode('utf-8'),
+                    message,
+                    hashlib.sha256).hexdigest()
+
+
+def make_web_token_jwt(token_id, token_type, token_max_age, server_secret=None):
+    if server_secret is None:
+        server_secret = LOGIN_WEB_TOKEN_TYPE_TO_SETTINGS_EXAMPLE[token_type]['server_secret']
+    now = int(time.time())
+    return jwt_encode(
+        {
+            'jti': token_id,
+            'iat': now,
+            'exp': now + token_max_age,
+        },
+        server_secret,
+        algorithm=JWT_ALGO_HMAC_SHA256,
+        required_claims=('jti', 'iat', 'exp'))
+
+
+def get_set_cookie_header_values(response):
+    return [v for k, v in response.headerlist if k == 'Set-Cookie']
+
+
+def assert_login_transaction_cookie_header(test_case,
+                                           response,
+                                           expected_cookie_value=None,
+                                           expected_max_age=None,
+                                           expected_cookie_attributes=()):
+    cookie_header_values = get_set_cookie_header_values(response)
+    test_case.assertEqual(len(cookie_header_values), 1)
+    cookie_header = cookie_header_values[0].lower()
+    test_case.assertIn('login_txn=', cookie_header)
+    if expected_cookie_value is not None:
+        test_case.assertIn(f'login_txn={expected_cookie_value}',
+                           cookie_header)
+    if expected_max_age is not None:
+        test_case.assertIn(f'max-age={expected_max_age}', cookie_header)
+    for attribute in expected_cookie_attributes:
+        test_case.assertIn(attribute, cookie_header)
+
+
+class TestN6LoginView(RequestHelperMixin, unittest.TestCase):
+
+    def setUp(self):
+        self.pyramid_config = self.prepare_pyramid_unittesting()
+        self.auth_manage_api_mock = self._make_auth_manage_api_mock()
+        self.pyramid_config.registry.auth_manage_api = self.auth_manage_api_mock
+
+    @classmethod
+    def get_concrete_view_class_kwargs(cls, view_class, request):
+        return make_portal_auth_related_view_testing_kwargs()
+
+    def _make_auth_manage_api_mock(self):
+        api_mock = MagicMock()
+        api_mock.__enter__.return_value = api_mock
+        api_mock.do_nonblocked_user_and_password_exist_and_match.return_value = True
+        api_mock.get_actual_mfa_key_base_or_none.return_value = 'test-mfa-key-base'
+        api_mock.create_web_token_for_nonblocked_user.return_value = (
+            datetime.datetime.utcnow())
+        return api_mock
+
+    def _perform_login_request(self):
+        request = self.create_request(N6LoginView,
+                                      login='user@example.com',
+                                      password='test-example-password')
+        self._adjust_request_for_body_only_params(request)
+        request.auth_data = None
+
+        return request.perform()
+
+    @staticmethod
+    def _adjust_request_for_body_only_params(request):
+        request.POST = request.params
+
+    def _get_created_web_token_data(self, expected_token_type):
+        (create_token_call,) = (
+            self.auth_manage_api_mock
+            .create_web_token_for_nonblocked_user
+            .call_args_list)
+        (token_id, token_type, login) = create_token_call.args
+        self.assertEqual(token_type, expected_token_type)
+        self.assertEqual(login, 'user@example.com')
+
+        return token_id
+
+    def test_login_first_step_response_sets_browser_bound_cookie(self):
+        response = self._perform_login_request()
+        self.assertEqual(response.status_code, 200)
+        token_id = self._get_created_web_token_data(WEB_TOKEN_TYPE_FOR_LOGIN)
+        expected_cookie_value = expected_login_transaction_cookie_value(
+            token_id, WEB_TOKEN_TYPE_FOR_LOGIN)
+        assert_login_transaction_cookie_header(
+            self,
+            response,
+            expected_cookie_value=expected_cookie_value,
+            expected_max_age=LOGIN_TOKEN_MAX_AGE,
+            expected_cookie_attributes=('httponly',
+                                        'secure',
+                                        'samesite=lax',
+                                        'path=/'))
+
+    def test_login_first_step_response_sets_browser_bound_cookie_with_samesite_strict(self):
+        strict_settings = dict(LOGIN_VIEW_TEST_SETTINGS)
+        strict_settings['login_transaction.cookie_samesite_strict'] = 'true'
+        with patch('n6lib.tests.test_pyramid_commons.LOGIN_VIEW_TEST_SETTINGS',
+                   strict_settings):
+            response = self._perform_login_request()
+        self.assertEqual(response.status_code, 200)
+        token_id = self._get_created_web_token_data(WEB_TOKEN_TYPE_FOR_LOGIN)
+        expected_cookie_value = expected_login_transaction_cookie_value(
+            token_id, WEB_TOKEN_TYPE_FOR_LOGIN)
+        assert_login_transaction_cookie_header(
+            self,
+            response,
+            expected_cookie_value=expected_cookie_value,
+            expected_max_age=LOGIN_TOKEN_MAX_AGE,
+            expected_cookie_attributes=('httponly',
+                                        'secure',
+                                        'samesite=strict',
+                                        'path=/'))
+
+    def test_login_first_step_forced_mfa_config_response_sets_browser_bound_cookie(self):
+        self.auth_manage_api_mock.get_actual_mfa_key_base_or_none.return_value = None
+        response = self._perform_login_request()
+        self.assertEqual(response.status_code, 403)
+        token_id = self._get_created_web_token_data(WEB_TOKEN_TYPE_FOR_MFA_CONFIG)
+        expected_cookie_value = expected_login_transaction_cookie_value(
+            token_id, WEB_TOKEN_TYPE_FOR_MFA_CONFIG)
+        assert_login_transaction_cookie_header(
+            self,
+            response,
+            expected_cookie_value=expected_cookie_value,
+            expected_max_age=LOGIN_MFA_CONFIG_TOKEN_MAX_AGE)
+
+    def test_login_first_step_failure_response_sets_indistinguishable_cookie(self):
+        self.auth_manage_api_mock.do_nonblocked_user_and_password_exist_and_match \
+            .return_value = False
+        token_data = {
+            'token_id': LOGIN_TOKEN_ID_EXAMPLE,
+            'created_on': datetime.datetime(2026, 11, 5, 12, 12, 12),
+        }
+        with patch.object(N6LoginView, 'generate_new_pseudo_token_data',
+                          return_value=token_data):
+            response = self._perform_login_request()
+        self.assertEqual(response.status_code, 200)
+        expected_cookie_value = expected_login_transaction_cookie_value(
+            LOGIN_TOKEN_ID_EXAMPLE, WEB_TOKEN_TYPE_FOR_LOGIN)
+        assert_login_transaction_cookie_header(
+            self,
+            response,
+            expected_cookie_value=expected_cookie_value,
+            expected_max_age=LOGIN_TOKEN_MAX_AGE,
+            expected_cookie_attributes=('httponly',
+                                        'secure',
+                                        'samesite=lax',
+                                        'path=/'))
+
+
+class TestN6LoginMFAView(RequestHelperMixin, unittest.TestCase):
+
+    def setUp(self):
+        self.pyramid_config = self.prepare_pyramid_unittesting()
+        self.auth_manage_api_mock = MagicMock()
+        self.pyramid_config.registry.auth_manage_api = self.auth_manage_api_mock
+
+    @classmethod
+    def get_concrete_view_class_kwargs(cls, view_class, request):
+        return make_portal_auth_related_view_testing_kwargs()
+
+    def _make_mfa_completion_request(self, token_jwt=None, cookie_value=None):
+        request = self.create_request(
+            N6LoginMFAView,
+            token=(token_jwt if token_jwt is not None else
+                   make_web_token_jwt(LOGIN_TOKEN_ID_EXAMPLE,
+                                      WEB_TOKEN_TYPE_FOR_LOGIN,
+                                      LOGIN_TOKEN_MAX_AGE)),
+            mfa_code='123321')
+        request.POST = request.params
+        request.auth_data = None
+        if cookie_value is not None:
+            request.cookies['login_txn'] = cookie_value
+        return request
+
+    def _assert_mfa_completion_rejected_without_auth_attempt(self, request):
+        with patch.object(N6LoginMFAView, '_authenticate') as authenticate_mock:
+            with self.assertRaises(HTTPForbidden) as exc_context:
+                request.perform()
+        authenticate_mock.assert_not_called()
+        self.auth_manage_api_mock.delete_web_token.assert_not_called()
+        assert_login_transaction_cookie_header(
+            self,
+            exc_context.exception,
+            expected_max_age=0)
+
+    def test_mfa_completion_without_browser_bound_cookie_is_rejected(self):
+        request = self._make_mfa_completion_request()
+        self._assert_mfa_completion_rejected_without_auth_attempt(request)
+
+    def test_mfa_completion_with_wrong_cookie_value_is_rejected(self):
+        request = self._make_mfa_completion_request(cookie_value='a' * 64)
+        self._assert_mfa_completion_rejected_without_auth_attempt(request)
+
+    def test_mfa_completion_with_pseudo_token_and_matching_cookie_is_rejected(self):
+        # A *pseudo token* is signed with a different server
+        # secret, so it cannot pass the `token` param's cleaning...
+        pseudo_token_jwt = make_web_token_jwt(
+            LOGIN_TOKEN_ID_EXAMPLE,
+            WEB_TOKEN_TYPE_FOR_LOGIN,
+            LOGIN_TOKEN_MAX_AGE,
+            server_secret=LOGIN_PSEUDO_TOKENS_SERVER_SECRET_EXAMPLE)
+        cookie_value = expected_login_transaction_cookie_value(
+            LOGIN_TOKEN_ID_EXAMPLE, WEB_TOKEN_TYPE_FOR_LOGIN)
+        request = self._make_mfa_completion_request(
+            token_jwt=pseudo_token_jwt,
+            cookie_value=cookie_value)
+        # ...so also with a *matching* cookie it gets rejected.
+        with patch.object(N6LoginMFAView, '_authenticate') as authenticate_mock:
+            with self.assertRaises(HTTPForbidden) as exc_context:
+                request.perform()
+        authenticate_mock.assert_not_called()
+        self.auth_manage_api_mock.delete_web_token.assert_not_called()
+        assert_login_transaction_cookie_header(
+            self,
+            exc_context.exception,
+            expected_max_age=0)
+
+    def test_mfa_completion_with_expired_token_and_matching_cookie_is_rejected(self):
+        expired_token_jwt = make_web_token_jwt(
+            LOGIN_TOKEN_ID_EXAMPLE,
+            WEB_TOKEN_TYPE_FOR_LOGIN,
+            -1)
+        cookie_value = expected_login_transaction_cookie_value(
+            LOGIN_TOKEN_ID_EXAMPLE, WEB_TOKEN_TYPE_FOR_LOGIN)
+        request = self._make_mfa_completion_request(
+            token_jwt=expired_token_jwt,
+            cookie_value=cookie_value)
+        with patch.object(N6LoginMFAView, '_authenticate') as authenticate_mock:
+            with self.assertRaises(HTTPForbidden) as exc_context:
+                request.perform()
+        authenticate_mock.assert_not_called()
+        self.auth_manage_api_mock.delete_web_token.assert_not_called()
+        assert_login_transaction_cookie_header(
+            self,
+            exc_context.exception,
+            expected_max_age=0)
+
+    def test_mfa_completion_with_wrong_mfa_code_deletes_web_token_and_cookie(self):
+        cookie_value = expected_login_transaction_cookie_value(
+            LOGIN_TOKEN_ID_EXAMPLE, WEB_TOKEN_TYPE_FOR_LOGIN)
+        request = self._make_mfa_completion_request(cookie_value=cookie_value)
+        with patch.object(N6LoginMFAView, '_authenticate',
+                          side_effect=HTTPForbidden):
+            with self.assertRaises(HTTPForbidden) as exc_context:
+                request.perform()
+        self.auth_manage_api_mock.delete_web_token.assert_called_once_with(
+            LOGIN_TOKEN_ID_EXAMPLE)
+        assert_login_transaction_cookie_header(
+            self,
+            exc_context.exception,
+            expected_max_age=0)
+
+    def test_mfa_completion_with_browser_bound_cookie_succeeds(self):
+        cookie_value = expected_login_transaction_cookie_value(
+            LOGIN_TOKEN_ID_EXAMPLE, WEB_TOKEN_TYPE_FOR_LOGIN)
+        request = self._make_mfa_completion_request(cookie_value=cookie_value)
+        auth_data = {'org_id': 'example.com', 'user_id': 'user@example.com'}
+        with patch.object(N6LoginMFAView, '_authenticate', return_value=auth_data):
+            response = request.perform()
+        self.assertEqual(response.status_code, 200)
+        assert_login_transaction_cookie_header(
+            self,
+            response,
+            expected_max_age=0)
+
+
+class TestN6LoginMFAConfigConfirmView(RequestHelperMixin, unittest.TestCase):
+
+    def setUp(self):
+        self.pyramid_config = self.prepare_pyramid_unittesting()
+        self.auth_manage_api_mock = MagicMock()
+        self.pyramid_config.registry.auth_manage_api = self.auth_manage_api_mock
+
+    @classmethod
+    def get_concrete_view_class_kwargs(cls, view_class, request):
+        return make_portal_auth_related_view_testing_kwargs()
+
+    def _make_mfa_config_confirm_request(self, token_jwt=None, cookie_value=None):
+        request = self.create_request(
+            N6LoginMFAConfigConfirmView,
+            token=(token_jwt if token_jwt is not None else
+                   make_web_token_jwt(LOGIN_TOKEN_ID_EXAMPLE,
+                                      WEB_TOKEN_TYPE_FOR_MFA_CONFIG,
+                                      LOGIN_MFA_CONFIG_TOKEN_MAX_AGE)),
+            mfa_code='123321')
+        request.POST = request.params
+        request.auth_data = None
+        if cookie_value is not None:
+            request.cookies['login_txn'] = cookie_value
+        return request
+
+    def test_mfa_config_confirm_without_browser_bound_cookie_is_rejected(self):
+        request = self._make_mfa_config_confirm_request()
+        with patch.object(N6LoginMFAConfigConfirmView,
+                          'turn_provisional_mfa_config_into_actual') as turn_mock:
+            with self.assertRaises(HTTPForbidden) as exc_context:
+                request.perform()
+        turn_mock.assert_not_called()
+        self.auth_manage_api_mock.delete_web_token.assert_not_called()
+        assert_login_transaction_cookie_header(
+            self,
+            exc_context.exception,
+            expected_max_age=0)
+
+    def test_mfa_config_confirm_with_pseudo_token_and_matching_cookie_is_rejected(self):
+        pseudo_token_jwt = make_web_token_jwt(
+            LOGIN_TOKEN_ID_EXAMPLE,
+            WEB_TOKEN_TYPE_FOR_MFA_CONFIG,
+            LOGIN_MFA_CONFIG_TOKEN_MAX_AGE,
+            server_secret=LOGIN_PSEUDO_TOKENS_SERVER_SECRET_EXAMPLE)
+        cookie_value = expected_login_transaction_cookie_value(
+            LOGIN_TOKEN_ID_EXAMPLE, WEB_TOKEN_TYPE_FOR_MFA_CONFIG)
+        request = self._make_mfa_config_confirm_request(
+            token_jwt=pseudo_token_jwt,
+            cookie_value=cookie_value)
+        with patch.object(N6LoginMFAConfigConfirmView,
+                          'turn_provisional_mfa_config_into_actual') as turn_mock:
+            with self.assertRaises(HTTPForbidden) as exc_context:
+                request.perform()
+        turn_mock.assert_not_called()
+        self.auth_manage_api_mock.delete_web_token.assert_not_called()
+        assert_login_transaction_cookie_header(
+            self,
+            exc_context.exception,
+            expected_max_age=0)
+
+    def test_mfa_config_confirm_with_expired_token_and_matching_cookie_is_rejected(self):
+        expired_token_jwt = make_web_token_jwt(
+            LOGIN_TOKEN_ID_EXAMPLE,
+            WEB_TOKEN_TYPE_FOR_MFA_CONFIG,
+            -1)
+        cookie_value = expected_login_transaction_cookie_value(
+            LOGIN_TOKEN_ID_EXAMPLE, WEB_TOKEN_TYPE_FOR_MFA_CONFIG)
+        request = self._make_mfa_config_confirm_request(
+            token_jwt=expired_token_jwt,
+            cookie_value=cookie_value)
+        with patch.object(N6LoginMFAConfigConfirmView,
+                          'turn_provisional_mfa_config_into_actual') as turn_mock:
+            with self.assertRaises(HTTPForbidden) as exc_context:
+                request.perform()
+        turn_mock.assert_not_called()
+        self.auth_manage_api_mock.delete_web_token.assert_not_called()
+        assert_login_transaction_cookie_header(
+            self,
+            exc_context.exception,
+            expected_max_age=0)
+
+    def test_mfa_config_confirm_error_deletes_web_token_and_cookie(self):
+        cookie_value = expected_login_transaction_cookie_value(
+            LOGIN_TOKEN_ID_EXAMPLE, WEB_TOKEN_TYPE_FOR_MFA_CONFIG)
+        request = self._make_mfa_config_confirm_request(cookie_value=cookie_value)
+        with patch.object(N6LoginMFAConfigConfirmView,
+                          'turn_provisional_mfa_config_into_actual',
+                          side_effect=HTTPForbidden):
+            with self.assertRaises(HTTPForbidden) as exc_context:
+                request.perform()
+        self.auth_manage_api_mock.delete_web_token.assert_called_once_with(
+            LOGIN_TOKEN_ID_EXAMPLE)
+        assert_login_transaction_cookie_header(
+            self,
+            exc_context.exception,
+            expected_max_age=0)
+
+    def test_mfa_config_confirm_wrong_mfa_code_retains_web_token_and_cookie(self):
+        cookie_value = expected_login_transaction_cookie_value(
+            LOGIN_TOKEN_ID_EXAMPLE, WEB_TOKEN_TYPE_FOR_MFA_CONFIG)
+        request = self._make_mfa_config_confirm_request(cookie_value=cookie_value)
+        with patch.object(N6LoginMFAConfigConfirmView,
+                          'turn_provisional_mfa_config_into_actual',
+                          side_effect=HTTPConflict):
+            with self.assertRaises(HTTPConflict) as exc_context:
+                request.perform()
+        self.auth_manage_api_mock.delete_web_token.assert_not_called()
+        self.assertEqual(get_set_cookie_header_values(exc_context.exception), [])
+
+    def test_mfa_config_confirm_with_browser_bound_cookie_succeeds(self):
+        cookie_value = expected_login_transaction_cookie_value(
+            LOGIN_TOKEN_ID_EXAMPLE, WEB_TOKEN_TYPE_FOR_MFA_CONFIG)
+        request = self._make_mfa_config_confirm_request(cookie_value=cookie_value)
+        auth_data = {'org_id': 'example.com', 'user_id': 'user@example.com'}
+        with patch.object(N6LoginMFAConfigConfirmView,
+                          'turn_provisional_mfa_config_into_actual',
+                          return_value=auth_data):
+            with patch.object(N6LoginMFAConfigConfirmView,
+                              'send_mail_notice_to_user'):
+                response = request.perform()
+        self.assertEqual(response.status_code, 200)
+        assert_login_transaction_cookie_header(
+            self,
+            response,
+            expected_max_age=0)
+
+
 @expand
 class TestInstantiationOfAuthenticationPolicies(unittest.TestCase):
 
@@ -1549,6 +2026,56 @@ class TestSSLUserAuthenticationPolicy(unittest.TestCase):
                       BaseUserAuthenticationPolicy.authenticated_userid)
         self.assertIs(SSLUserAuthenticationPolicy.effective_principals,
                       BaseUserAuthenticationPolicy.effective_principals)
+
+
+
+class TestAuthTktUserAuthenticationPolicy(unittest.TestCase):
+
+    SAMPLE_MERGED_CREDENTIALS = 'ORGid,USERid'
+    SAMPLE_AUTH_DATA = dict(org_id='ORGid', user_id='USERid')
+
+    def setUp(self):
+        self.mock = Mock(__class__=AuthTktUserAuthenticationPolicy)
+        self.meth = MethodProxy(AuthTktUserAuthenticationPolicy, self.mock, [
+            'merge_orgid_userid',
+        ])
+
+    def _make_request_mock(self, auth_data=None):
+        request = MagicMock()
+        request.auth_data = auth_data
+        return request
+
+    def test__authenticated_userid__ok(self):
+        request = self._make_request_mock(auth_data=self.SAMPLE_AUTH_DATA)
+        result = self.meth.authenticated_userid(request)
+        self.assertEqual(self.SAMPLE_MERGED_CREDENTIALS, result)
+
+    def test__authenticated_userid__no_auth_data(self):
+        request = self._make_request_mock(auth_data=None)
+        result = self.meth.authenticated_userid(request)
+        self.assertIsNone(result)
+
+    def test__effective_principals__when_authenticated(self):
+        request = self._make_request_mock(auth_data=self.SAMPLE_AUTH_DATA)
+        result = self.meth.effective_principals(request)
+        self.assertIn(Everyone, result)
+        self.assertIn(Authenticated, result)
+        self.assertIn(self.SAMPLE_MERGED_CREDENTIALS, result)
+
+    def test__effective_principals__when_not_authenticated(self):
+        request = self._make_request_mock(auth_data=None)
+        result = self.meth.effective_principals(request)
+        self.assertIn(Everyone, result)
+        self.assertNotIn(Authenticated, result)
+
+    def test__effective_principals__stale_cookie_blocked_user(self):
+        self.mock._auth_tkt_policy.effective_principals.return_value = (
+            [Everyone, Authenticated])
+        request = self._make_request_mock(auth_data=None)
+        result = self.meth.effective_principals(request)
+        self.assertIn(Everyone, result)
+        self.assertNotIn(Authenticated, result)
+        self.mock._auth_tkt_policy.effective_principals.assert_not_called()
 
 
 
@@ -1860,15 +2387,24 @@ class TestOIDCUserAuthenticationPolicy(OIDCProviderPatchMixin, unittest.TestCase
         self.assertIn(Everyone, effective_principals)
 
     def test__effective_principals__without_auth_header(self):
+        self.request_mock.auth_data = self.SAMPLE_AUTH_DATA
         effective_principals = self.inst.effective_principals(self.request_mock)
-        self.assertIsInstance(effective_principals, Mock)
-        self.inst._auth_tkt_policy.effective_principals.assert_called_once()
+        self.assertIn(Everyone, effective_principals)
+        self.assertIn(Authenticated, effective_principals)
+        self.assertIn(self.SAMPLE_VALID_MERGED_CREDENTIALS, effective_principals)
+
+    def test__effective_principals__without_auth_header__no_auth_data(self):
+        effective_principals = self.inst.effective_principals(self.request_mock)
+        self.assertIn(Everyone, effective_principals)
+        self.assertNotIn(Authenticated, effective_principals)
 
     def test__effective_principals__with_auth_header__oidc_api_inactive(self):
         self._request_registry_mock.oidc_provider_api.is_connection_active = False
+        self.request_mock.auth_data = self.SAMPLE_AUTH_DATA
         effective_principals = self.inst.effective_principals(self.request_mock)
-        self.assertIsInstance(effective_principals, Mock)
-        self.inst._auth_tkt_policy.effective_principals.assert_called_once()
+        self.assertIn(Everyone, effective_principals)
+        self.assertIn(Authenticated, effective_principals)
+        self.assertIn(self.SAMPLE_VALID_MERGED_CREDENTIALS, effective_principals)
 
     def test__get_auth_data__ok(self):
         with self._prepare__get_auth_data_mocks(self.SAMPLE_VALID_TOKEN):
@@ -2186,6 +2722,238 @@ class TestOIDCUserAuthenticationPolicy(OIDCProviderPatchMixin, unittest.TestCase
                         is_blocked=False)
         raise AuthDatabaseAPILookupError
 
+
+
+@expand
+class TestAuthTktSessionCookieFlags(unittest.TestCase):
+    """
+    Tests that `AuthTktUserAuthenticationPolicy` configures the
+    underlying `AuthTktAuthenticationPolicy` with the expected
+    session-cookie security attributes (HttpOnly, SameSite, etc.).
+    """
+
+    _SAMPLE_SETTINGS = {
+        'session_cookie_sign_secret': 'a' * 64,
+    }
+
+    def _create_policy(self, settings=None):
+        given_settings = dict(self._SAMPLE_SETTINGS)
+        if settings:
+            given_settings.update(settings)
+        return AuthTktUserAuthenticationPolicy(given_settings)
+
+    def _get_cookie(self, policy):
+        return policy._auth_tkt_policy.cookie
+
+    def _get_cookie_profile(self, policy):
+        return self._get_cookie(policy).cookie_profile
+
+    @foreach(
+        param(attr='httponly', expected=True),
+        param(attr='samesite', expected='Lax'),
+        param(attr='secure', expected=True),
+        param(attr='domains', expected=None),
+        param(attr='path', expected='/'),
+        param(attr='max_age', expected=7200),
+    )
+    def test_default_cookie_profile_flags(self, attr, expected):
+        policy = self._create_policy()
+        actual = getattr(self._get_cookie_profile(policy), attr)
+        self.assertEqual(actual, expected)
+
+    @foreach(
+        param(attr='wild_domain', expected=False),
+        param(attr='parent_domain', expected=False),
+        param(attr='domain', expected=None),
+        param(attr='secure', expected=True),
+        param(attr='timeout', expected=7200),
+        param(attr='reissue_time', expected=None),
+        param(attr='max_age', expected=7200),
+    )
+    def test_default_cookie_helper_flags(self, attr, expected):
+        policy = self._create_policy()
+        actual = getattr(self._get_cookie(policy), attr)
+        self.assertEqual(actual, expected)
+
+    @foreach(
+        param(value='false', expected='Lax'),
+        param(value='true', expected='Strict'),
+    )
+    def test_explicit_samesite_strict(self, value, expected):
+        policy = self._create_policy(
+            {'session_cookie_samesite_strict': value})
+        self.assertEqual(
+            self._get_cookie_profile(policy).samesite, expected)
+
+    def test_explicit_secure_false(self):
+        policy = self._create_policy(
+            {'session_cookie_secure': 'false'})
+        self.assertFalse(self._get_cookie(policy).secure)
+
+    def test_explicit_secure_true(self):
+        policy = self._create_policy(
+            {'session_cookie_secure': 'true'})
+        self.assertTrue(self._get_cookie(policy).secure)
+
+    def test_explicit_path(self):
+        policy = self._create_policy(
+            {'session_cookie_path': '/portal'})
+        self.assertEqual(
+            self._get_cookie_profile(policy).path, '/portal')
+
+    def test_explicit_timeout_sets_timeout_and_max_age(self):
+        policy = self._create_policy(
+            {'session_timeout': '3600'})
+        self.assertEqual(self._get_cookie(policy).timeout, 3600)
+        self.assertEqual(self._get_cookie(policy).max_age, 3600)
+        self.assertIsNone(self._get_cookie(policy).reissue_time)
+
+    def test_explicit_timeout_zero_means_no_expiration(self):
+        policy = self._create_policy(
+            {'session_timeout': '0'})
+        self.assertIsNone(self._get_cookie(policy).timeout)
+        self.assertIsNone(self._get_cookie(policy).max_age)
+
+
+    PARAMS_SAMESITE = paramseq(
+        param(
+            samesite_opt={},
+            samesite_test=(lambda v: '; samesite=lax' in v),
+        ).label('samesite_default'),
+
+        param(
+            samesite_opt={'session_cookie_samesite_strict': 'true'},
+            samesite_test=(lambda v: '; samesite=strict' in v),
+        ).label('samesite_strict'),
+
+        param(
+            samesite_opt={'session_cookie_samesite_strict': 'false'},
+            samesite_test=(lambda v: '; samesite=lax' in v),
+        ).label('samesite_lax'),
+    )
+
+    PARAMS_SECURE = paramseq(
+        param(
+            secure_opt={},
+            secure_test=(lambda v: '; secure' in v),
+        ).label('secure_default'),
+
+        param(
+            secure_opt={'session_cookie_secure': 'true'},
+            secure_test=(lambda v: '; secure' in v),
+        ).label('secure_true'),
+
+        param(
+            secure_opt={'session_cookie_secure': 'false'},
+            secure_test=(lambda v: '; secure' not in v),
+        ).label('secure_false'),
+    )
+
+    PARAMS_PATH = paramseq(
+        param(
+            path_opt={},
+            path_test=(lambda v: '; path=/' in v),
+        ).label('path_default'),
+
+        param(
+            path_opt={'session_cookie_path': '/foo/bar'},
+            path_test=(lambda v: '; path=/foo/bar' in v),
+        ).label('path_custom'),
+    )
+
+    PARAMS_TIMEOUT = paramseq(
+        param(
+            timeout_opt={},
+            timeout_test=(lambda v: ('; max-age=' in v) and ('; expires=' in v)),
+        ).label('timeout_default'),
+
+        param(
+            timeout_opt={'session_timeout': '7200'},
+            timeout_test=(lambda v: ('; max-age=' in v) and ('; expires=' in v)),
+        ).label('timeout_custom'),
+
+        param(
+            timeout_opt={'session_timeout': '0'},
+            timeout_test=(lambda v: ('; max-age=' not in v) and ('; expires=' not in v)),
+        ).label('timeout_disabled'),
+    )
+
+    @foreach(PARAMS_SAMESITE)
+    @foreach(PARAMS_SECURE)
+    @foreach(PARAMS_PATH)
+    @foreach(PARAMS_TIMEOUT)
+    def test_remember_method_produces_just_one_cookie_with_expected_attributes(
+        self,
+        secure_opt, secure_test,
+        samesite_opt, samesite_test,
+        path_opt, path_test,
+        timeout_opt, timeout_test,
+    ):
+        policy = self._create_policy({
+            **secure_opt,
+            **samesite_opt,
+            **path_opt,
+            **timeout_opt,
+        })
+        fake_request = SimpleNamespace(domain='whatever', environ=sen.environ)
+
+        result = policy.remember(fake_request, 'o1.org,user@o1.org')
+
+        try:
+            [(header_name, header_value)] = result
+        except (ValueError, TypeError) as exc:
+            raise AssertionError(f'unexpected {result=}') from exc
+        assert isinstance(header_name, str)
+        assert isinstance(header_value, str)
+        assert header_name.lower() == 'set-cookie'
+        v = header_value.lower()
+        assert '; httponly' in v
+        assert '; domain=' not in v and 'whatever' not in v
+        assert secure_test(v)
+        assert samesite_test(v)
+        assert path_test(v)
+        assert timeout_test(v)
+
+    @foreach(PARAMS_SAMESITE)
+    @foreach(PARAMS_SECURE)
+    @foreach(PARAMS_PATH)
+    @foreach(
+        param(timeout_opt={}),
+        param(timeout_opt={'session_timeout': '7200'}),
+        param(timeout_opt={'session_timeout': '0'}),
+    )
+    def test_forget_method_produces_just_one_cookie_with_expected_attributes(
+        self,
+        secure_opt, secure_test,
+        samesite_opt, samesite_test,
+        path_opt, path_test,
+        timeout_opt,
+    ):
+        policy = self._create_policy({
+            **secure_opt,
+            **samesite_opt,
+            **path_opt,
+            **timeout_opt,
+        })
+        fake_request = SimpleNamespace(domain='whatever', environ=sen.environ)
+
+        result = policy.forget(fake_request)
+
+        try:
+            [(header_name, header_value)] = result
+        except (ValueError, TypeError) as exc:
+            raise AssertionError(f'unexpected {result=}') from exc
+        assert isinstance(header_name, str)
+        assert isinstance(header_value, str)
+        assert header_name.lower() == 'set-cookie'
+        v = header_value.lower()
+        assert '; httponly' in v
+        assert '; domain=' not in v and 'whatever' not in v
+        assert secure_test(v)
+        assert samesite_test(v)
+        assert path_test(v)
+        assert '; max-age=0' in v
+        assert '; expires=wed, 31-dec-97 23:59:59 gmt' in v
 
 
 ### TODO: test other classes...

@@ -1,4 +1,4 @@
-# Copyright (c) 2015-2025 NASK. All rights reserved.
+# Copyright (c) 2015-2026 NASK. All rights reserved.
 
 import copy
 import datetime
@@ -9,8 +9,10 @@ from unittest_expander import (
     expand,
     foreach,
     param,
+    paramseq,
 )
 
+from n6lib.common_helpers import make_dict_delta
 from n6lib.data_spec import N6DataSpec
 from n6lib.datetime_helpers import (
     FixedOffsetTimezone,
@@ -30,31 +32,94 @@ class TestN6DataSpec(TestCaseMixin, unittest.TestCase):
     # constants related to the actual behaviour of N6DataSpec
 
     PARAM_KEYS = {
-        'id', 'rid', 'client', 'ignored',
-        'source', 'restriction', 'confidence', 'category',
-        'time.min', 'time.max', 'time.until',
-        'origin', 'name', 'name.sub', 'target',
-        'ip', 'ip.net', 'asn', 'cc',
-        'url', 'url.sub', 'url.b64', 'fqdn', 'fqdn.sub',
-        'proto', 'sport', 'dport', 'dip',
-        'md5', 'sha1', 'sha256',
-        'active.min', 'active.max', 'active.until',
-        'status', 'replaces',
-        'modified.min', 'modified.max', 'modified.until',
-        'opt.primary', 'opt.limit',
+        'id',
+        'id.not',
+        'rid',
+        'rid.not',
+        'client',
+        'client.not',
+        'ignored',
+        'source',
+        'source.not',
+        'restriction',
+        'restriction.not',
+        'confidence',
+        'confidence.not',
+        'category',
+        'category.not',
+        'time.min',
+        'time.max',
+        'time.until',
+        'origin',
+        'origin.not',
+        'name',
+        'name.not',
+        'name.sub',
+        'name.sub.not',
+        'target',
+        'target.not',
+        'ip',
+        'ip.not',
+        'ip.net',
+        'ip.net.not',
+        'asn',
+        'asn.not',
+        'cc',
+        'cc.not',
+        'url',
+        'url.not',
+        'url.sub',
+        'url.sub.not',
+        'url.b64',
+        'fqdn',
+        'fqdn.not',
+        'fqdn.sub',
+        'fqdn.sub.not',
+        'proto',
+        'proto.not',
+        'sport',
+        'sport.not',
+        'dport',
+        'dport.not',
+        'dip',
+        'dip.not',
+        'md5',
+        'md5.not',
+        'sha1',
+        'sha1.not',
+        'sha256',
+        'sha256.not',
+        'active.min',
+        'active.max',
+        'active.until',
+        'status',
+        'status.not',
+        'replaces',
+        'replaces.not',
+        'modified.min',
+        'modified.max',
+        'modified.until',
+        'opt.primary',
+        'opt.limit',
     }
 
     RESTRICTED_PARAM_KEYS = {
         'client',
+        'client.not',
         'ignored',
         'rid',
+        'rid.not',
         'restriction',
+        'restriction.not',
         'dip',
+        'dip.not',
         'name.sub',
+        'name.sub.not',
     }
 
     ANONYMIZED_PARAM_KEYS = {
         'source',
+        'source.not',
     }
 
     UNRESTRICTED_PARAM_KEYS = PARAM_KEYS - (RESTRICTED_PARAM_KEYS | ANONYMIZED_PARAM_KEYS)
@@ -208,13 +273,14 @@ class TestN6DataSpec(TestCaseMixin, unittest.TestCase):
         'confidence': ['high', 'medium'],
         'ip': ['100.101.102.103'],
         'cc': ['PL', 'US'],
-        'asn': ['AS80000', '1'],
+        'asn.not': ['AS80000', '1'],
         'dport': ['1234'],
         'ip.net': ['100.101.102.103/32', '1.2.3.4/7'],
         'time.min': ['2014-04-01 01:07:42+02:00'],
         'active.min': ['2015-05-02T24:00'],
         'url': [u'http://www.ołówek.EXAMPLĘ.com/\udcddπœ\udcffę\udcff³¢ą.py'],
         'url.sub': [('xx' + 682 * u'\udccc')],
+        'url.sub.not': [u'\udccc'],
         'url.b64': ['aHR0cDovL3d3dy5vxYLDs3dlay5FWEFNUEzEmC5jb20v3c-AxZP_xJnts7_Cs8KixIUucHk='],
         'fqdn': ['www.test.org', u'www.ołówek.EXAMPLĘ.com'],
         'fqdn.sub': ['ołówek'],
@@ -227,13 +293,14 @@ class TestN6DataSpec(TestCaseMixin, unittest.TestCase):
         'confidence': ['high', 'medium'],
         'ip': ['100.101.102.103'],
         'cc': ['PL', 'US'],
-        'asn': [80000, 1],
+        'asn.not': [80000, 1],
         'dport': [1234],
         'ip.net': [('100.101.102.103', 32), ('1.2.3.4', 7)],
         'time.min': [datetime.datetime(2014, 3, 31, 23, 7, 42)],
         'active.min': [datetime.datetime(2015, 5, 3)],
         'url': [u'http://www.ołówek.EXAMPLĘ.com/\udcddπœ\udcffę\udcff³¢ą.py'],
         'url.sub': [u'xx' + 682 * u'\udccc'],
+        'url.sub.not': [u'\udccc'],
         'url.b64': [b'http://www.o\xc5\x82\xc3\xb3wek.EXAMPL\xc4\x98.com/'
                     b'\xdd\xcf\x80\xc5\x93\xff\xc4\x99\xed\xb3\xbf\xc2\xb3\xc2\xa2\xc4\x85.py'],
         'fqdn': ['www.test.org', 'www.xn--owek-qqa78b.xn--exampl-14a.com'],
@@ -251,12 +318,14 @@ class TestN6DataSpec(TestCaseMixin, unittest.TestCase):
         'ip': False,
         'cc': False,
         'asn': False,
+        'asn.not': False,
         'dport': False,
         'ip.net': False,
         'active.min': False,
         'url': False,
         'fqdn': False,
         'url.sub': False,
+        'url.sub.not': False,
         'url.b64': False,
         'fqdn.sub': False,
         'opt.primary': False,
@@ -420,7 +489,7 @@ class TestN6DataSpec(TestCaseMixin, unittest.TestCase):
             self.ds.restricted_result_keys,
             self.RESTRICTED_RESULT_KEYS)
 
-    @foreach(
+    param_cleaning_base_cases = (
         # without `request_parameters`
         param(
             raw=dict(raw_param_dict_base),
@@ -970,6 +1039,44 @@ class TestN6DataSpec(TestCaseMixin, unittest.TestCase):
                 source=[]),
         ),
     )
+
+    @paramseq
+    def param_cleaning_cases(cls):
+        for case in cls.param_cleaning_base_cases:
+            yield case
+            if derived_case := cls._derive_case_with_not(case):
+                yield derived_case
+
+    @classmethod
+    def _derive_case_with_not(cls, base_case):
+        case_kwargs = copy.deepcopy(base_case._kwargs)
+        raw = case_kwargs['raw']
+        if added_raw_keys := [
+            delta_key.key_obj
+            for delta_key in make_dict_delta(cls.raw_param_dict_base, raw)
+            if delta_key.op == '+'
+        ]:
+            request_parameters = (
+                case_kwargs
+                .get('res_limits', {})
+                .get('request_parameters')
+            )
+            expected_cleaned = case_kwargs.get('expected_cleaned')
+            for key in added_raw_keys:
+                if (key.startswith('opt.')
+                      or key.endswith(('.min', '.max', '.until'))
+                      or key == 'ignored'):
+                    continue
+                key_not = f'{key}.not'
+                raw[key_not] = raw.pop(key)
+                if (request_parameters is not None) and key in request_parameters:
+                    request_parameters[key_not] = request_parameters.pop(key)
+                if (expected_cleaned is not None) and key in expected_cleaned:
+                    expected_cleaned[key_not] = expected_cleaned.pop(key)
+            return param(**case_kwargs)
+        return None
+
+    @foreach(param_cleaning_cases)
     def test__clean_param_dict(self, raw, full_access, res_limits,
                                expected_cleaned=None, expected_error=None):
         deep_copy_of_raw = copy.deepcopy(raw)

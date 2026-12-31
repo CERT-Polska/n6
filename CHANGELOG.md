@@ -25,6 +25,257 @@ Some features of this document's layout were inspired by
 [Keep a Changelog](https://keepachangelog.com/).
 
 
+## [4.49.0] (2026-12-31)
+
+#### General Audience Stuff
+
+- [data sources, config] Added two *Shadowserver* data sources (parsers):
+  `shadowserver.iab` and `shadowserver.compromised-iot`. When it comes to
+  their configuration, see the relevant additions to the configuration
+  prototype file `etc/n6/60_shadowserver.conf`.
+
+- [data sources] From now on, the `zoneh.rss` parser sets `url` to
+  complete URLs, as provided by the source. Extracting `fqdn` was
+  undesirable, and has been removed (note that the `n6enrich` component
+  extracts `fqdn` from `url`, when needed).
+
+- [data pipeline, docs] Revamped `n6aggregator` -- deeply changing
+  (fixing, enhancing, replacing and refactoring) the code in the
+  `n6datapipeline.aggregator` module. In particular: **replaced the
+  aggregation algorithm**; the new one is much simpler, more robust and
+  more memory-efficient. Several long-standing bugs in the aggregator
+  behavior (including the possibility of losing data) have been fixed. See
+  also the relevant parts of the *System/Configuration/Programming-Only*
+  subsection below...
+
+- [portal, lib, config, etc/docker, setup, cli, ...] Made several
+  *security*-focused fixes, updates and adjustments. See the relevant
+  bullet points (directly below as well as in the next subsection,
+  *System/Configuration/Programming-Only*)
+
+- [portal, lib] *Security fixes*: the Portal authentication cookie
+  (`auth_tkt`) is now always issued with the `HttpOnly` and `SameSite`
+  attributes set (the latter -- to `Lax`, by default), and never with a
+  `Domain` attribute. Previously, the missing `HttpOnly` flag made the
+  cookie readable by JavaScript, exposing authenticated sessions to theft
+  via XSS. Also, changed the session timeout behavior... For details, see
+  the bullet point whose opening words are "*Security*-focused changes",
+  in the *System/Configuration/Programming-Only* subsection below...
+
+- [portal, lib] *Security fix*: prevent cross-site login-session swapping:
+  now every response to `POST /login` sets a signed, `HttpOnly`/`Secure`
+  and `SameSite` cookie (named `login_txn` by default) binding the issued
+  login web token (or MFA-config-setup web token) to the browser in which
+  the login transaction has been started; the `POST /login/mfa` and `POST
+  /login/mfa_config/confirm` endpoints reject (`403`) redemptions not
+  confirmed by a matching cookie value.
+
+- [portal, lib] *Security fix*: formerly, a cryptographically valid but
+  stale `auth_tkt` cookie could grant the `Authenticated` principal even
+  when `request.auth_data` was `None` (user/org blocked or deleted). Now,
+  principals are built exclusively from DB-backed `request.auth_data`.
+
+- [portal] Made significant UX fixes/improvements to the *sign-up* and
+  *organization settings* views (clicking the "plus" button is no longer
+  required to confirm a value!). Also, the sign-up wizard gained a new
+  confirmation modal, showing the user-provided data before the final
+  submission.
+
+- [portal, lib] Relaxed the validation of e-mail addresses being user
+  *logins*, allowing them to contain `+` characters.
+
+- [rest api] New query parameter variant -- *negated*, with the parameter
+  name suffixed by `.not` -- is available for most unrestricted parameters
+  (nearly all, excluding those specifying *time ranges* and global *query
+  options*) as well as some restricted (for-privileged-users-only) ones.
+
+- [rest api, portal, lib] Fixed a deadlock in the inter-process
+  synchronization algorithm used by the *pickle cache* mechanism
+  (a part of the Auth API's *prefetching* mechanism), and made certain
+  improvements to it, including *security*-related ones.
+
+#### System/Configuration/Programming-Only
+
+- [setup] Added/removed/updated certain dependencies. See also the next
+  bullet point...
+
+- [setup, cli, etc/docker, docs, ...] Made a bunch of *security-related*
+  fixes/updates/adjustments/improvements to `do_setup.py`, `tasks.py`,
+  numerous `requirements*.txt`/`*constraints*.txt`/`pyproject.toml` files
+  as well as some `Dockerfile`s and a few other ones... Also, added
+  `uv`/`pip`-dedicated `requirements*.{in,txt}` files (with hashes; now
+  `do_setup.py` installs those two tools only in the versions locked in
+  these files). All those fixes and hardening are mainly, but not only,
+  related to the global security incident known as [eMudhra Intermediate
+  CA Compromise](https://emudhra.we-have-a-problem.com/). The changes,
+  among others, include two **modifications to the interface of the
+  `do_setup.py` script**: the `-u`/`--update-basis-setup-tools` option
+  is no longer supported, and the `-E` option's long name changed to
+  `--no-enforce-uv-and-pip-versions` (previously: `--no-ensure-uv`),
+  and its semantics changed as well; see also the current help text
+  printed by the command `./do_setup.py --help`.
+
+- [data pipeline, config] Regarding the `aggregator` configuration section:
+  the **`finished_groups_count_triggering_restart` option is no longer
+  supported** (use `dispensable_payloads_count_triggering_clean_stop`
+  instead, see below).
+
+- [data pipeline, config, etc/docker] Due to the changes to the
+  `n6aggregator` component described in the previous subsection,
+  new options in the `aggregator` configuration section are now
+  supported (none of them is required; generally, they have sensible
+  defaults): `aggregation_period`, `aggregation_period_per_source`,
+  `events_per_batch`, `pause_between_batches`, `max_source_held_groups`,
+  `dispensable_payloads_count_triggering_clean_stop`, `run_in_loop`.
+  See also the relevant comments in `etc/n6/07_aggregator.conf`.
+
+- [data pipeline, config, docs] The revamped version of `n6aggregator`
+  supports more fine-grained configuration (in particular, via the
+  aforementioned `aggregation_period` and `aggregation_period_per_source`
+  configuration options); to avoid starving the IO loop and excessively
+  buffering data in RAM, added *batched publishing* of suppressed events
+  (enabled by default, see the aforementioned options `events_per_batch`
+  and `pause_between_batches`; if you want to disable the mechanism, set
+  `events_per_batch` to `0`); added the possibility of limiting the
+  number of *groups kept in RAM for each source* (disabled by default;
+  see the option `max_source_held_groups`); also, revamped the parts
+  related to *payload storage*, making them not only faster and more
+  disk-space-efficient, but also much better in controlling the
+  *data/state integrity*, including automatic removal of the entire
+  state if an integrity problem is detected.
+
+- [data pipeline, config] An *important `n6aggregator`-behavior-related
+  change* was also made to the *auto-restarting/stopping* procedure (one
+  that allows to shrink the payload storage disk space after a configured
+  number of aggregation groups have been processed). Previously, the
+  shrinking was made at the beginning of the aggregator activity; and,
+  what is more important, the restart was performed within the same
+  Python interpreter process. Now the shrinking is made only *after* the
+  configured number of processed groups is reached (see the aforementioned
+  `dispensable_payloads_count_triggering_clean_stop` configuration option);
+  and, most importantly, the default behavior is a *process exit with
+  status code `0`* -- so that, now, it is the responsibility of external
+  tooling/infrastructure (such as Supervisor) to start `n6aggregator`
+  again. To enforce the previous *in-process* restart behavior, set the
+  aforementioned `run_in_loop` configuration option to `true`.
+
+- [portal, lib, config, etc/docker] *Security*-focused changes: now the
+  `session_timeout` option, unless explicitly set to `0` (which means
+  the same as previously leaving the option unset), bounds the absolute
+  lifetime of the session (which means that the auth ticket is no longer
+  reissued, so `timeout` always counts from signing in, not from the last
+  activity!), and the cookie's `Max-Age` is set to the same value; the
+  default value of `session_timeout` is now `7200` (2 hours). The
+  `session_reissue_time` option is now ignored. Besides `session_timeout`,
+  the configurable session-cookie options are now: the two already existing
+  ones (`session_cookie_sign_secret` and `session_cookie_secure`, without
+  any changes to semantics/behavior) and two new ones:
+  `session_cookie_samesite_strict` (the default is `false`, which sets
+  `SameSite=Lax`; specify `true` to set `SameSite=Strict`) and
+  `session_cookie_path` (sets `Path`; the default is `/`). There are no
+  configuration options for specifying `HttpOnly` (as it is *always* set)
+  and `Domain` (which is *never* set; note that setting it would,
+  counterintuitively, ease the restrictions rather than tighten them).
+
+- [portal, lib, config, etc/docker] Added the `login_transaction` section
+  (options: `cookie_name`, `cookie_salt`, `cookie_path`, `cookie_secure`,
+  `cookie_samesite_strict`) to the supported Portal configuration -- with
+  sensible defaults, so no configuration changes are required. The login
+  transaction cookie's attribute `HttpOnly` is always set. To set the
+  attribute `SameSite=Strict` instead of the default `SameSite=Lax`,
+  change the value of the `cookie_samesite_strict` option to `true`.
+
+- [portal, lib] `AuthTktUserAuthenticationPolicy.authenticated_userid()`
+  /`effective_principals()` now delegate to `BaseUserAuthenticationPolicy`
+  instead of the raw Pyramid AuthTkt policy, so that stale cookies of
+  blocked/deleted users no longer satisfy `permission='auth'`. (The change
+  is related to a *security fix* described in the *General Audience Stuff`
+  section above.)
+
+- [portal, rest api, lib, event db, config, etc/docker] REST API and
+  Portal API gained (via `n6lib.data_backend_api.N6DataBackendAPI`) three
+  new configuration options: `event_db.connection_pool_class` (by default
+  set to `QueuePool`, for backward compatibility reasons; but it can be
+  set to any *SQLAlchemy connection pool* class, in particular `NullPool`;
+  the latter appears to be quite useful -- given that RocksDB, after a
+  transaction, keeps memory unreleased until the connection is closed...);
+  `event_db.engine_extra_kwargs` (allowing to define nearly any keyword
+  arguments to `sqlalchemy.engine_from_config()`, including also `pool_*`
+  and `max_overflow` ones...); and `event_db.session_variables` (allowing
+  you to customize values of any MariaDB server's *session variables*, in
+  particular `wait_timeout`). Also, more reasonable defaults (than the
+  previously hardcoded values) are now provided for the `wait_timeout`
+  session variable and certain *connection-pool*-related keyword arguments
+  to `sqlalchemy.engine_from_config()` (`pool_*` and `max_overflow` ones).
+  Note that now they depend on the chosen *connection pool* class; i.e.,
+  the `wait_timeout`'s and entire `event_db.engine_extra_kwargs`'s default
+  values are different for `QueuePool` vs. `NullPool` vs. any other *pool
+  connection* class. Typically, setting the `event_db.connection_pool_class`
+  option to `QueuePool` or `NullPool` will be sufficient, because the other
+  new options will get correct values *out-of-the-box*. See also the
+  relevant comments in `etc/web/conf/restapi.ini`.
+
+- [rest api, lib, config, etc/docker] Made enhancements related to adding
+  *negated* parameters to *n6 REST API*'s query parameter set (`*.not`,
+  see earlier...) -- including backward incompatible changes and additions
+  -- to: `n6lib.data_backend_api`, `n6lib.data_spec`, `n6lib.db_events`
+  and `n6lib.generate_test_events` (among others, added the following
+  class methods to `n6lib.db_events.n6NormalizedData`: `key_not_query()`,
+  `like_not_query()` and `ip_net_not_query()`). Apart from that, revamped
+  large portions of the `n6lib.generate_test_events.RandomEvent` class
+  (making a bunch of improvements and fixes) as well as modified related
+  configuration prototype files... Also, added a new exception class to
+  the `n6lib.generate_test_events` module: `NoEventForTheseParamsError`.
+
+- [data sources, data pipeline, portal, rest api, lib, tests, docs, ...]
+  A bunch of minor or tests-related fixes/adjustments/enhancements/additions.
+
+#### Programming-Only
+
+- [data sources, lib, docs] `n6datasources.parsers.shadowserver`:
+  simplified some parts of the code, making advantage of the fact that
+  the `asn`/`cc` components of `address` are never needed to be set at
+  this stage of event processing.
+
+- [lib, docs] Added to `n6lib.class_helpers`: `CombinedDedentedStr`.
+
+- [lib, docs] Added to `n6lib.common_helpers`: `MissingValueMakingDict`,
+  `call_in_separate_thread()`, `parse_json_lines()`, `walk_exception_chain()`.
+
+- [lib, docs] Deprecated in `n6lib.common_helpers`: `AtomicallySavedFile`
+  (Use `n6lib.file_helpers.AtomicWriterProvider` instead).
+
+- [lib, docs] Removed from `n6lib.common_helpers`:
+  `get_unseen_cause_or_context_exc()` (use `walk_exception_chain()` instead).
+
+- [lib, docs] Added to `n6lib.datetime_helpers`: `DateTimeRange`,
+  `as_utc_datetime()`.
+
+- [lib, docs] Added to `n6lib.file_helpers`: `AtomicWriterProvider`,
+  `FilesystemExclusiveFlag`, `HardenedBinaryWriter`, `as_byte_view()`,
+  `as_path_str()`, `flush_and_fsync_file()`, `fsync_dir()`,
+  `read_chunks()`, `write_chunks()`, `write_byte_views()`.
+
+- [lib, docs] Made changes to `n6lib.file_helpers`'s tools: `FileAccessor`,
+  `StampedFileAccessor` and `SignedStampedFileAccessor`. In particular,
+  they became more strict regarding accepted values of the `mode`
+  argument to reader/writer methods. Also, internally, now they make
+  use of `n6lib.file_helpers.AtomicWriterProvider`, rather than the
+  deprecated `n6lib.common_helpers.AtomicallySavedFile` class.
+
+- [lib, docs] Added to `n6lib.unit_test_helpers`:
+  `JSONLinesWhoseContentIsEqualTo`.
+
+- [lib, docs] Made changes to `n6lib.http_helpers: `RequestPerformer`'s
+  constructor gained a new keyword-only parameter, `response_callback`;
+  `MultiRequestPerformer` became *thread-safe* (now, it inherits from
+  `threading.local`, so it can be used independently in multiple threads)
+  and *reentrant* as a context manager (for a particular instance and in
+  a particular thread, only the outermost `with` block is meaningful).
+
+- [lib] `n6sdk.datetime_helpers`: added missing `__all__`.
+
+
 ## [4.42.0] (2026-06-03)
 
 #### General Audience Stuff
@@ -1736,6 +1987,7 @@ Python-3-only (more precisely: are compatible with CPython 3.9).
 **The first public release of *n6*.**
 
 
+[4.49.0]: https://github.com/CERT-Polska/n6/compare/v4.42.0...v4.49.0
 [4.42.0]: https://github.com/CERT-Polska/n6/compare/v4.40.0...v4.42.0
 [4.40.0]: https://github.com/CERT-Polska/n6/compare/v4.38.0...v4.40.0
 [4.38.0]: https://github.com/CERT-Polska/n6/compare/v4.31.3...v4.38.0

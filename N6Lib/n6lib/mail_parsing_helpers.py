@@ -318,8 +318,8 @@ class ParsedEmailMessage(email.message.EmailMessage):
             ) -> 'ParsedEmailMessage':
 
         msg = email.message_from_bytes(raw_message_source, policy=parsed_email_policy)
-        msg.raw_message_source = raw_message_source
         assert isinstance(msg, ParsedEmailMessage)
+        msg.raw_message_source = raw_message_source
         return msg
 
 

@@ -1,5 +1,6 @@
-# Copyright (c) 2013-2025 NASK. All rights reserved.
+# Copyright (c) 2013-2026 NASK. All rights reserved.
 
+import ast
 import copy
 import contextlib
 import dataclasses
@@ -8,14 +9,21 @@ import itertools
 import sys
 import unittest
 from datetime import datetime as dt
+from types import SimpleNamespace
 from unittest.mock import (
     ANY,
+    call,
     MagicMock,
     patch,
     sentinel as sen,
 )
 
+import pytest
 from sqlalchemy import and_
+from sqlalchemy.pool import (
+    NullPool,
+    QueuePool,
+)
 from unittest_expander import (
     expand,
     foreach,
@@ -38,6 +46,391 @@ from n6lib.unit_test_helpers import (
 
 ## TODO: more N6DataBackendAPI tests
 ## TODO: more _EventsQueryProcessor tests (__init__ etc.)
+
+
+class TestN6DataBackendAPIConstructor:
+
+    @pytest.fixture(autouse=True)
+    def _unwrap_init(self, monkeypatch):
+        # Getting rid of the `@singleton`-added wrapper.
+        monkeypatch.setattr(
+            N6DataBackendAPI,
+            '__init__',
+            N6DataBackendAPI.__init__.__wrapped__,  # noqa
+        )
+
+    @pytest.fixture
+    def mocks(self, monkeypatch):
+        configure_db_session_mock = MagicMock()
+        monkeypatch.setattr(
+            N6DataBackendAPI,
+            'configure_db_session',
+            configure_db_session_mock,
+        )
+
+        install_session_variables_setter_mock = MagicMock()
+        monkeypatch.setattr(
+            N6DataBackendAPI,
+            '_install_session_variables_setter',
+            install_session_variables_setter_mock,
+        )
+
+        engine_from_config_mock = MagicMock(return_value=sen.engine)
+        monkeypatch.setattr(
+            'n6lib.data_backend_api.engine_from_config',
+            engine_from_config_mock,
+        )
+
+        return SimpleNamespace(
+            configure_db_session=configure_db_session_mock,
+            install_session_variables_setter=install_session_variables_setter_mock,
+            engine_from_config=engine_from_config_mock,
+            expected_engine=sen.engine,
+        )
+
+    @pytest.fixture
+    def default_expected_engine_extra_kwargs(self, expected_pool_class):
+        if expected_pool_class is QueuePool:
+            return {
+                'pool_pre_ping': True,
+                'pool_recycle': 300,
+                'pool_timeout': 20,
+                'pool_size': 4,
+                'max_overflow': 4
+            }
+        if expected_pool_class is NullPool:
+            return {
+                'pool_pre_ping': True,
+                'pool_reset_on_return': None,
+            }
+        return {}
+
+    @pytest.fixture
+    def default_expected_session_variables(self, expected_pool_class):
+        default_sql_mode_flags = [
+            'STRICT_TRANS_TABLES',
+            'ERROR_FOR_DIVISION_BY_ZERO',
+            'NO_AUTO_CREATE_USER',
+            'NO_AUTO_VALUE_ON_ZERO',
+            'NO_ENGINE_SUBSTITUTION',
+            'NO_ZERO_DATE',
+            'NO_ZERO_IN_DATE',
+        ]
+        common_defaults = {
+            'sql_mode': f"'{','.join(default_sql_mode_flags)}'",
+            'time_zone': "'+00:00'",
+        }
+        if expected_pool_class is QueuePool:
+            return {**common_defaults, 'wait_timeout': 400}
+        if expected_pool_class is NullPool:
+            return {**common_defaults, 'wait_timeout': 30}
+        return {**common_defaults, 'wait_timeout': 7200}
+
+    @pytest.fixture(params=[
+        None,
+        'str-no_items',
+        'str-some_items_overridden',
+        'str-all_items_overridden',
+        'str-other_items_added',
+        'dict-no_items',
+        'dict-some_items_overridden',
+    ])
+    def engine_extra_kwargs_settings_part(
+        self,
+        request,
+        default_expected_engine_extra_kwargs,
+        expected_pool_class,
+    ):
+        variant = request.param
+        if variant is None:
+            return {}   # (no `event_db.engine_extra_kwargs` in settings)
+
+        if variant.endswith('-no_items'):
+            items = {}  # (`event_db.engine_extra_kwargs = {}` in settings)
+        elif variant.endswith('-some_items_overridden'):
+            items = {'pool_pre_ping': False}
+            assert (
+                items.keys() < default_expected_engine_extra_kwargs.keys()
+                and all(items[k] != default_expected_engine_extra_kwargs[k] for k in items)
+                or expected_pool_class is sen.other_pool_class
+            )
+        elif variant.endswith('-all_items_overridden'):
+            if expected_pool_class is QueuePool:
+                items = {
+                    'pool_pre_ping': False,
+                    'pool_recycle': 123,
+                    'pool_timeout': 42,
+                    'pool_size': 17,
+                    'max_overflow': 7,
+                }
+            else:
+                items = {
+                    'pool_pre_ping': False,
+                    'pool_reset_on_return': "rollback",
+                }
+            assert (
+                items.keys() == default_expected_engine_extra_kwargs.keys()
+                and all(items[k] != default_expected_engine_extra_kwargs[k] for k in items)
+                or expected_pool_class is sen.other_pool_class
+            )
+        elif variant.endswith('-other_items_added'):
+            items = {'some_other': [3, 14, 159]}
+            assert not items.keys() <= default_expected_engine_extra_kwargs.keys()
+        else:
+            raise AssertionError(f'unrecognized {variant=}')
+
+        if variant.startswith('str-'):
+            items = repr(items)  # (string, `ast.literal_eval`-deserializable)
+        elif not variant.startswith('dict-'):
+            raise AssertionError(f'unrecognized {variant=}')
+
+        return {'event_db.engine_extra_kwargs': items}
+
+    @pytest.fixture(params=[
+        None,
+        'str-no_items',
+        'str-some_items_overridden',
+        'str-all_items_overridden',
+        'str-other_items_added',
+        'dict-no_items',
+        'dict-all_items_overridden',
+    ])
+    def session_variables_settings_part(
+        self,
+        request,
+        default_expected_session_variables,
+    ):
+        variant = request.param
+        if variant is None:
+            return {}   # (no `event_db.session_variables` in settings)
+
+        if variant.endswith('-no_items'):
+            items = {}  # (`event_db.session_variables = {}` in settings)
+        elif variant.endswith('-some_items_overridden'):
+            items = {'wait_timeout': 932}
+            assert (
+                items.keys() < default_expected_session_variables.keys()
+                and all(items[k] != default_expected_session_variables[k] for k in items)
+            )
+        elif variant.endswith('-all_items_overridden'):
+            items = {
+                'sql_mode': "'AND,NOW,FOR,SOMETHING,COMPLETELY,DIFFERENT'",
+                'time_zone': "'Nobody expects the Spanish UTC+01:00!'",
+                'wait_timeout': 1670,
+            }
+            assert (
+                items.keys() == default_expected_session_variables.keys()
+                and all(items[k] != default_expected_session_variables[k] for k in items)
+            )
+        elif variant.endswith('-other_items_added'):
+            items = {'some_other': "'Norwegian Blue'"}
+            assert not items.keys() <= default_expected_session_variables.keys()
+        else:
+            raise AssertionError(f'unrecognized {variant=}')
+
+        if variant.startswith('str-'):
+            items = repr(items)  # (string, `ast.literal_eval`-deserializable)
+        elif not variant.startswith('dict-'):
+            raise AssertionError(f'unrecognized {variant=}')
+
+        return {'event_db.session_variables': items}
+
+    @pytest.fixture
+    def settings(
+        self,
+        day_step_settings_part,
+        charset_settings_part,
+        ssl_settings_part,
+        pool_class_settings_part,
+        engine_extra_kwargs_settings_part,
+        session_variables_settings_part,
+    ):
+        return copy.deepcopy(dict(
+            **day_step_settings_part,
+            **charset_settings_part,
+            **ssl_settings_part,
+            **pool_class_settings_part,
+            **engine_extra_kwargs_settings_part,
+            **session_variables_settings_part,
+        ))
+
+    @pytest.fixture
+    def expected_engine_extra_kwargs(
+        self,
+        default_expected_engine_extra_kwargs,
+        settings,
+    ):
+        from_settings = settings.get('event_db.engine_extra_kwargs', {})
+        if isinstance(from_settings, str):
+            from_settings = ast.literal_eval(from_settings)
+        return {
+            **default_expected_engine_extra_kwargs,
+            **from_settings,
+        }
+
+    @pytest.fixture
+    def expected_session_variables(
+        self,
+        default_expected_session_variables,
+        settings,
+    ):
+        from_settings = settings.get('event_db.session_variables', {})
+        if isinstance(from_settings, str):
+            from_settings = ast.literal_eval(from_settings)
+        return {
+            **default_expected_session_variables,
+            **from_settings,
+        }
+
+    @pytest.mark.parametrize(
+        (
+            'day_step_settings_part',
+            'expected_day_step',
+        ),
+        [
+            pytest.param(
+                {},
+                1,
+                id='day_step_default',
+            ),
+            pytest.param(
+                {'day_step': '5'},
+                5,
+                id='day_step_custom',
+            ),
+        ],
+    )
+    @pytest.mark.parametrize(
+        (
+            'charset_settings_part',
+            'expected_charset',
+        ),
+        [
+            pytest.param(
+                {},
+                'utf8mb4',
+                id='charset_default',
+            ),
+            pytest.param(
+                {'sqlalchemy_event_db_connect_charset': 'latin2'},
+                'latin2',
+                id='charset_custom',
+            ),
+        ],
+    )
+    @pytest.mark.parametrize(
+        (
+            'ssl_settings_part',
+            'expected_ssl_kw',
+        ),
+        [
+            pytest.param(
+                {},
+                {},
+                id='without_ssl',
+            ),
+            pytest.param(
+                {
+                    'mysql.api.ssl_cacert': '/some/where/ca-cert.pem',
+                    'mysql.api.ssl_cert': '/some/where/client-cert.pem',
+                    'mysql.api.ssl_key': '/some/where/client-key.pem',
+                },
+                {
+                    'ssl': {
+                        'ca': '/some/where/ca-cert.pem',
+                        'cert': '/some/where/client-cert.pem',
+                        'key': '/some/where/client-key.pem',
+                    },
+                },
+                id='with_ssl',
+            ),
+        ],
+    )
+    @pytest.mark.parametrize(
+        (
+            'pool_class_settings_part',
+            'expected_pool_class',
+        ),
+        [
+            pytest.param(
+                {},
+                QueuePool,
+                id='pool_class_default',
+            ),
+            pytest.param(
+                {'event_db.connection_pool_class': 'QueuePool'},
+                QueuePool,
+                id='pool_class_QueuePool-as_short_name',
+            ),
+            pytest.param(
+                {'event_db.connection_pool_class': 'sqlalchemy.pool.QueuePool'},
+                QueuePool,
+                id='pool_class_QueuePool-as_dotted_path',
+            ),
+            pytest.param(
+                {'event_db.connection_pool_class': QueuePool},
+                QueuePool,
+                id='pool_class_QueuePool-as_type_object',
+            ),
+            pytest.param(
+                {'event_db.connection_pool_class': 'NullPool'},
+                NullPool,
+                id='pool_class_NullPool-as_short_name',
+            ),
+            pytest.param(
+                {'event_db.connection_pool_class': 'sqlalchemy.pool.NullPool'},
+                NullPool,
+                id='pool_class_NullPool-as_dotted_path',
+            ),
+            pytest.param(
+                {'event_db.connection_pool_class': NullPool},
+                NullPool,
+                id='pool_class_NullPool-as_type_object',
+            ),
+            pytest.param(
+                {'event_db.connection_pool_class': sen.other_pool_class},
+                sen.other_pool_class,
+                id='pool_class_other',
+            ),
+        ],
+    )
+    def test(
+        self,
+        settings,
+        mocks,
+        expected_day_step,
+        expected_charset,
+        expected_ssl_kw,
+        expected_pool_class,
+        expected_engine_extra_kwargs,
+        expected_session_variables,
+    ):
+        expected_configuration_arg = copy.deepcopy(settings)
+
+        instance = N6DataBackendAPI(settings)
+
+        assert instance.day_step == expected_day_step
+        assert mocks.engine_from_config.mock_calls == [
+            call(
+                expected_configuration_arg,
+                'sqlalchemy.',
+                isolation_level='REPEATABLE READ',
+                connect_args=dict(
+                    charset=expected_charset,
+                    use_unicode=True,
+                    binary_prefix=True,
+                    **expected_ssl_kw,
+                ),
+                poolclass=expected_pool_class,
+                **expected_engine_extra_kwargs,
+            ),
+        ]
+        assert mocks.install_session_variables_setter.mock_calls == [
+            call(mocks.expected_engine, **expected_session_variables),
+        ]
+        assert mocks.configure_db_session.mock_calls == [
+            call(mocks.expected_engine),
+        ]
 
 
 class TestN6DataBackendAPI__delete_opt_prefixed_params(unittest.TestCase):
@@ -75,41 +468,69 @@ class Test_EventsQueryProcessor__get_key_to_query_func(unittest.TestCase):
         with patch.object(cls, 'queried_model_class') as qmc_mock:
             key_to_query_func = _get_key_to_query_func(cls, data_spec)
         key_query = qmc_mock.key_query
+        key_not_query = qmc_mock.key_not_query
         self.assertEqual(key_to_query_func, {
             'active.max': qmc_mock.active_bl_query,
             'active.min': qmc_mock.active_bl_query,
             'active.until': qmc_mock.active_bl_query,
             'asn': key_query,
+            'asn.not': key_not_query,
             'category': key_query,
+            'category.not': key_not_query,
             'cc': key_query,
+            'cc.not': key_not_query,
             'confidence': key_query,
+            'confidence.not': key_not_query,
             'dip': key_query,
+            'dip.not': key_not_query,
             'dport': key_query,
+            'dport.not': key_not_query,
             'fqdn': key_query,
+            'fqdn.not': key_not_query,
             'fqdn.sub': qmc_mock.like_query,
+            'fqdn.sub.not': qmc_mock.like_not_query,
             'id': key_query,
+            'id.not': key_not_query,
             'ignored': qmc_mock.single_flag_query,
             'ip': key_query,
+            'ip.not': key_not_query,
             'ip.net': qmc_mock.ip_net_query,
+            'ip.net.not': qmc_mock.ip_net_not_query,
             'md5': key_query,
+            'md5.not': key_not_query,
             'modified.max': qmc_mock.modified_query,
             'modified.min': qmc_mock.modified_query,
             'modified.until': qmc_mock.modified_query,
             'name': key_query,
+            'name.not': key_not_query,
             'name.sub': qmc_mock.like_query,
+            'name.sub.not': qmc_mock.like_not_query,
             'origin': key_query,
+            'origin.not': key_not_query,
             'proto': key_query,
+            'proto.not': key_not_query,
             'replaces': key_query,
+            'replaces.not': key_not_query,
             'restriction': key_query,
+            'restriction.not': key_not_query,
             'rid': key_query,
+            'rid.not': key_not_query,
             'sha1': key_query,
+            'sha1.not': key_not_query,
             'sha256': key_query,
+            'sha256.not': key_not_query,
             'source': key_query,
+            'source.not': key_not_query,
             'sport': key_query,
+            'sport.not': key_not_query,
             'status': key_query,
+            'status.not': key_not_query,
             'target': key_query,
+            'target.not': key_not_query,
             'url': key_query,
+            'url.not': key_not_query,
             'url.sub': qmc_mock.like_query,
+            'url.sub.not': qmc_mock.like_not_query,
             'url.b64': qmc_mock.url_b64_experimental_query,
         })
 
@@ -119,10 +540,15 @@ class Test_EventsQueryProcessor_generate_query_results__time_query_components(un
 
     _UTCNOW = dt(2015, 1, 3, 17, 18, 19)
 
+    _PARAM_CLIENT = 'PARAM_CLIENT'
+    _PARAM_CLIENT_NOT = 'PARAM_CLIENT_NOT'
+
     @paramseq
     def cases(cls):
-        for regarding_query_with_join in [True, False]:
-            yield from cls._case_bases(regarding_query_with_join)
+        for cl in [{}, {cls._PARAM_CLIENT: sen.client_org_ids}]:
+            for cln in [{}, {cls._PARAM_CLIENT_NOT: sen.client_not_org_ids}]:
+                regarding_query_with_join = cl | cln
+                yield from cls._case_bases(regarding_query_with_join)
 
     @staticmethod
     def _format_expected_reprs_for_time_window(upper_op, upper, lower, *,
@@ -462,9 +888,11 @@ class Test_EventsQueryProcessor_generate_query_results__time_query_components(un
             given_time_constraints_items['time.min'],
             given_time_constraints_items.get('time.max'),
             given_time_constraints_items.get('time.until'))
-        mock._client_org_ids = (
-            sen.client_org_ids if regarding_query_with_join
-            else None)
+        assert regarding_query_with_join.keys() <= {
+            self._PARAM_CLIENT, self._PARAM_CLIENT_NOT,
+        }
+        mock._client_org_ids = regarding_query_with_join.get(self._PARAM_CLIENT)
+        mock._client_not_org_ids = regarding_query_with_join.get(self._PARAM_CLIENT_NOT)
         with patch('n6lib.data_backend_api.and_', and_mock), \
              patch('n6lib.data_backend_api.utcnow', return_value=self._UTCNOW):
             list(meth.generate_query_results())
@@ -488,6 +916,7 @@ class Test_EventsQueryProcessor_generate_query_results__time_query_components(un
         query_mock = MagicMock()
         query_mock.filter.return_value = query_mock
         query_mock.join.return_value = query_mock
+        query_mock.outerjoin.return_value = query_mock
         query_mock.order_by.side_effect = side_effect_of_order_by
         return query_mock
 

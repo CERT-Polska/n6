@@ -30,4 +30,26 @@ describe('getParsedRegisterData', () => {
     expect(getParsedRegisterData(data)).toStrictEqual(expected);
     // more convertArrayToString tests in './convertFormData.test.ts'
   });
+
+  it('trims array values and excludes empty placeholders', () => {
+    const data: IStepTwoForm = {
+      org_id: 'org',
+      actual_name: 'Example',
+      email: 'user@example.com',
+      submitter_title: 'Admin',
+      submitter_firstname_and_surname: 'Example User',
+      notification_language: 'EN',
+      notification_emails: [{ value: ' user@example.com ' }, { value: '' }, { value: '   ' }],
+      asns: [{ value: ' 123 ' }, { value: '' }],
+      fqdns: [{ value: '__:__' }, { value: ' example.com ' }],
+      ip_networks: [{ value: '' }]
+    };
+
+    expect(getParsedRegisterData(data)).toMatchObject({
+      notification_emails: 'user@example.com',
+      asns: '123',
+      fqdns: 'example.com',
+      ip_networks: ''
+    });
+  });
 });

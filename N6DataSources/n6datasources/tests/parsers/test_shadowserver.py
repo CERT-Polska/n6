@@ -1,4 +1,4 @@
-# Copyright (c) 2013-2023 NASK. All rights reserved.
+# Copyright (c) 2013-2026 NASK. All rights reserved.
 
 import datetime
 import unittest
@@ -54,6 +54,7 @@ from n6datasources.parsers.shadowserver import (
     ShadowserverArd202204Parser,
     ShadowserverRdpeudp202204Parser,
     ShadowserverDvrDhcpdiscover202204Parser,
+    ShadowserverIab202606Parser,
     ShadowserverHttp202204Parser,
     ShadowserverHttpTldPl202601Parser,
     ShadowserverFtp202204Parser,
@@ -71,6 +72,7 @@ from n6datasources.parsers.shadowserver import (
     ShadowserverAmqp202204Parser,
     ShadowserverMsmq202308Parser,
     ShadowserverBgp202312Parser,
+    ShadowserverCompromisedIot202612Parser,
 )
 from n6datasources.tests.parsers._parser_test_mixin import ParserTestMixin
 from n6lib.datetime_helpers import parse_iso_datetime_to_utc
@@ -2845,6 +2847,44 @@ class TestShadowserverHttp202204Parser(ParserTestMixin, unittest.TestCase):
             ]
         )
 
+class TestShadowserverIab202606Parser(ParserTestMixin, unittest.TestCase):
+
+    PARSER_SOURCE = 'shadowserver.iab'
+    PARSER_RAW_FORMAT_VERSION_TAG = '202606'
+    PARSER_CLASS = ShadowserverIab202606Parser
+    PARSER_BASE_CLASS = _BaseShadowserverParser
+    PARSER_CONSTANT_ITEMS = {
+        'restriction': 'need-to-know',
+        'confidence': 'medium',
+        'category': 'bots',
+    }
+
+    def cases(self):
+        yield (
+            b'"timestamp","protocol","src_ip","src_port","src_asn","src_geo","src_region","src_city","src_hostname",'
+            b'"src_naics","src_sector","device_vendor","device_type","device_model","severity","dst_ip","dst_port",'
+            b'"dst_asn","dst_geo","dst_region","dst_city","dst_hostname","dst_naics","dst_sector","public_source",'
+            b'"infection","family","tag","application","version","event_id","account","detail","org_domain","machine_name"\n'
+            
+            b'"2025-02-10 01:34:00",tcp,1.1.1.1,,54321,ZZ,Region,City,node01.example.com,0,'
+            b'"Communications, Service Provider, and Hosting Service",,,,critical,172.16.0.1,80,'
+            b'65534,ZZ,Region,City,node01.example.net,0,"Communications, Service Provider, and Hosting Service",,'
+            b'malwarefoo,malwarefoo,,http,,,,alias:persystentnybot,,node01'
+            ,
+            [
+                dict(
+                    time='2025-02-10 01:34:00',
+                    address=[{'ip': '1.1.1.1'}],
+                    dip='172.16.0.1',
+                    dport=80,
+                    proto='tcp',
+                    name='malwarefoo',
+                    additional_data='alias:persystentnybot',
+                    device_id='node01',
+                ),
+            ]
+        )
+
 
 class TestShadowserverHttpTldPl202601Parser(ParserTestMixin, unittest.TestCase):
 
@@ -3413,6 +3453,55 @@ class TestShadowserverBgp202312Parser(ParserTestMixin, unittest.TestCase):
                     address=[{'ip': "0.0.0.3"}],
                     dport=179,
                     proto='tcp',
+                ),
+            ]
+        )
+
+class TestShadowserverCompromisedIot202612Parser(ParserTestMixin, unittest.TestCase):
+    PARSER_SOURCE = 'shadowserver.compromised-iot'
+    PARSER_RAW_FORMAT_VERSION_TAG = '202612'
+    PARSER_CLASS = ShadowserverCompromisedIot202612Parser
+    PARSER_BASE_CLASS = BaseParser
+    PARSER_CONSTANT_ITEMS = {
+        'restriction': 'need-to-know',
+        'confidence': 'medium',
+        'category': 'bots',
+    }
+
+    def cases(self):
+        yield (
+            b'"timestamp","severity","ip","protocol","port","hostname","tag",'
+            b'"asn","geo","region","city","naics","hostname_source","sector",'
+            b'"device_vendor","device_type","device_model","device_version",'
+            b'"source_type","category","family","status","detail","public_source",'
+            b'"account","server_host_key","malpubkey_sha256","version"\n'
+
+            b'"2026-11-30 04:41:58","critical","1.1.1.1","tcp",40000,'
+            b'"internet.example.com","honeypot-http-scan",55555,"PL","JAKISREGION",'
+            b'"MIASTO",543210,,"Information","SomeVendor","router",,,"honeypot",,,,,,,,,\n'
+
+            b'"2026-11-30 00:52:30","critical","2.2.2.2","tcp",22,"ip-2-2-2-2.static.reverse.pl",'
+            b'"ssh",34567,"PL","INNYREGION","INNEMIASTO",,"ptr",,,,,,"scan",,,"compromised",,,"admin",'
+            b'"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA==",'
+            b'"fffffffffffffffffffffffffffffffffffffffffffffffffffffffff",\n'
+            ,
+            [
+                dict(
+                    time='2026-11-30 04:41:58',
+                    address=[{'ip': '1.1.1.1'}],
+                    dport=40000,
+                    proto='tcp',
+                    name='compromised,somevendor,router',
+                    device_vendor='SomeVendor',
+                    device_type='router',
+                    origin='honeypot',
+                ),
+                dict(
+                    time='2026-11-30 00:52:30',
+                    address=[{'ip': '2.2.2.2'}],
+                    dport=22,
+                    proto='tcp',
+                    name='compromised,ssh'
                 ),
             ]
         )

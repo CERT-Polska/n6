@@ -1,5 +1,6 @@
-# Copyright (c) 2020-2025 NASK. All rights reserved.
+# Copyright (c) 2020-2026 NASK. All rights reserved.
 
+import pathlib
 from unittest.mock import (
     ANY,
     call,
@@ -178,3 +179,66 @@ class TestCertPlShieldCollector(BaseCollectorTestCase):
     @foreach(cases)
     def test(self, **kwargs):
         self._perform_test(**kwargs)
+
+
+    @foreach(
+        param(
+            # No customizations.
+            config_content='''
+                [CertPlShieldCollector]
+            ''',
+            expected_effective_config={
+                'base_request_headers': {},
+                'download_retries': 3,
+                'download_timeout': (12.1, 25),
+                'heartbeat_interval': 60,
+                'state_dir': pathlib.Path('~/.n6state').expanduser(),
+                'custom_url': '',
+                'url': 'https://hole.cert.pl/domains/v2/domains.csv',
+                'row_count_mismatch_is_fatal': False,
+            },
+        ),
+        param(
+            # No customizations, except for `custom_url`.
+            config_content='''
+                [CertPlShieldCollector]
+                custom_url = http://localhost:12345/here/but/what
+            ''',
+            expected_effective_config={
+                'base_request_headers': {},
+                'download_retries': 3,
+                'download_timeout': (12.1, 25),
+                'heartbeat_interval': 60,
+                'state_dir': pathlib.Path('~/.n6state').expanduser(),
+                'custom_url': 'http://localhost:12345/here/but/what',
+                'url': 'http://localhost:12345/here/but/what',  # <- Note this
+                'row_count_mismatch_is_fatal': False,
+            },
+        ),
+        param(
+            # Full customization.
+            config_content='''
+                [CertPlShieldCollector]
+                base_request_headers = {'X-Foo': 'Bar'}
+                download_retries = 42
+                download_timeout = 3.14
+                heartbeat_interval = 44
+                state_dir = /home/dataman/.my-fancy-state-dir
+                custom_url = http://localhost:12345/here/but/what
+            ''',
+            expected_effective_config={
+                'base_request_headers': {'X-Foo': 'Bar'},
+                'download_retries': 42,
+                'download_timeout': 3.14,
+                'heartbeat_interval': 44,
+                'state_dir': pathlib.Path('/home/dataman/.my-fancy-state-dir'),
+                'custom_url': 'http://localhost:12345/here/but/what',
+                'url': 'http://localhost:12345/here/but/what',  # <- Note this
+                'row_count_mismatch_is_fatal': False,
+            },
+        ),
+    )
+    def test_effective_config(self, config_content, expected_effective_config):
+        collector = self.prepare_collector(self.COLLECTOR_CLASS,
+                                           config_content=config_content)
+        assert collector.config == expected_effective_config

@@ -25,6 +25,8 @@ import { postRegister } from 'api/register';
 import { getParsedRegisterData } from 'utils/parseRegisterData';
 import { IAgreement } from 'api/services/agreements';
 import { isRequired } from 'components/forms/validation/validators';
+import FormConfirmationModal from 'components/forms/FormConfirmationModal';
+import SignUpStepTwoComparison from 'components/pages/signUp/SignUpStepTwoComparison';
 
 export interface IStepTwoForm {
   org_id: string;
@@ -46,6 +48,8 @@ interface IProps {
 }
 
 const SignUpStepTwo: FC<IProps> = ({ changeStep, tosVersions, agreements }) => {
+  const [showConfirmationModal, setShowConfirmationModal] = useState(false);
+  const [dataToRegister, setDataToRegister] = useState<FormData>(new FormData());
   const { messages, locale } = useTypedIntl();
   const [hasSubmitError, setHasSubmitError] = useState(false);
   const [checkedAgreements, setCheckedAgreements] = useState(
@@ -92,6 +96,11 @@ const SignUpStepTwo: FC<IProps> = ({ changeStep, tosVersions, agreements }) => {
     formData.append('terms_version', tosVersions[locale]);
     formData.append('agreements', checkedAgreements.join());
 
+    setDataToRegister(formData);
+    setShowConfirmationModal(true);
+  };
+
+  const sendDataToRegister = async (formData: FormData) => {
     try {
       await sendRegistrationData(formData, {
         onSuccess: () => {
@@ -101,8 +110,6 @@ const SignUpStepTwo: FC<IProps> = ({ changeStep, tosVersions, agreements }) => {
     } catch (error) {
       setHasSubmitError(true);
     }
-
-    return data;
   };
 
   // Prevent form submission on pressing Enter key
@@ -215,6 +222,7 @@ const SignUpStepTwo: FC<IProps> = ({ changeStep, tosVersions, agreements }) => {
               name="notification_emails"
               header={messages.signup_notificationEmails_header}
               label={messages.signup_notificationEmail_label}
+              entryFieldPlaceholder={messages.signup_add_notification_email}
               validate={validateEmailNotRequired}
               tooltip={
                 <Tooltip
@@ -231,6 +239,7 @@ const SignUpStepTwo: FC<IProps> = ({ changeStep, tosVersions, agreements }) => {
               name="asns"
               header={messages.signup_asn_header}
               label={messages.signup_asn_label}
+              entryFieldPlaceholder={messages.signup_add_asn}
               validate={validateAsnNumber}
               tooltip={
                 <Tooltip
@@ -247,6 +256,7 @@ const SignUpStepTwo: FC<IProps> = ({ changeStep, tosVersions, agreements }) => {
               name="fqdns"
               header={messages.signup_fqdn_header}
               label={messages.signup_fqdn_label}
+              entryFieldPlaceholder={messages.signup_add_fqdn}
               validate={validateDomainNotRequired}
               tooltip={
                 <Tooltip
@@ -263,6 +273,7 @@ const SignUpStepTwo: FC<IProps> = ({ changeStep, tosVersions, agreements }) => {
               name="ip_networks"
               header={messages.signup_ipNetwork_header}
               label={messages.signup_ipNetwork_label}
+              entryFieldPlaceholder={messages.signup_add_ipNetwork}
               validate={validateIpNetwork}
               tooltip={
                 <Tooltip
@@ -309,6 +320,16 @@ const SignUpStepTwo: FC<IProps> = ({ changeStep, tosVersions, agreements }) => {
           )}
         </form>
       </FormProvider>
+      <FormConfirmationModal
+        show={showConfirmationModal}
+        onHide={() => setShowConfirmationModal(false)}
+        onConfirm={() => {
+          sendDataToRegister(dataToRegister);
+          setShowConfirmationModal(false);
+        }}
+        comparisonElement={<SignUpStepTwoComparison formData={dataToRegister} />}
+        mode="signup"
+      />
     </>
   );
 };

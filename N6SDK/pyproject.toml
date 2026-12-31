@@ -74,7 +74,7 @@ n6sdk_api_test = "n6sdk._api_test_tool.api_test_tool:main"
 
 
 [build-system]
-requires = ["setuptools>=77.0.3"]
+requires = ["setuptools>=80.0.0"]
 build-backend = "setuptools.build_meta"
 
 [tool.setuptools.packages.find]

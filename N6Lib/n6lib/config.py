@@ -1,4 +1,4 @@
-# Copyright (c) 2013-2023 NASK. All rights reserved.
+# Copyright (c) 2013-2026 NASK. All rights reserved.
 
 import ast
 import collections
@@ -2644,7 +2644,7 @@ class ConfigMixin(UnsupportedClassAttributesMixin):
             `settings` (a mapping or `None`; default: `None`):
                 If not `None` it should be a mapping containing
                 Pyramid-like settings (see the description of the
-                `settings` argument if tne docs of `Config`).
+                `settings` argument in tne docs of `Config`).
 
         Any kwargs (unrestricted, except that `settings` is forbidden):
             If given, they will be engaged as *format kwargs* to make

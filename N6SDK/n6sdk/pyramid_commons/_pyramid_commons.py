@@ -1,4 +1,4 @@
-# Copyright (c) 2013-2025 NASK. All rights reserved.
+# Copyright (c) 2013-2026 NASK. All rights reserved.
 
 import datetime
 import functools
@@ -276,7 +276,7 @@ class AbstractViewBase(object):
     def preprocess_param_values(self, key, values):
         chain_iterables = itertools.chain.from_iterable
         return list(chain_iterables(self.iter_values_from_param_value(key, val)
-                    for val in values))
+                                    for val in values))
 
     def iter_values_from_param_value(self, key, value):
         yield value

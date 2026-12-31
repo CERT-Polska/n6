@@ -465,7 +465,7 @@ mail_notices_api.active = false
 
     * install the [*MailDump* fake SMTP
       server](https://pypi.org/project/maildump/) by executing the command:
-      `pip install maildump`, and then run it in the background by executing
+      `uv pip install maildump`, and then run it in the background by executing
       the command: `maildump -p maildump.pidfile` (it will start listening
       for SMTP connections on port 1025; see also: `maildump --help`).
 
@@ -783,7 +783,7 @@ active = false
 
     * if you haven't already done so when configuring *n6 Portal*, install the
       [*MailDump* fake SMTP server](https://pypi.org/project/maildump/) by
-      executing the command: `pip install maildump`, and then run it in the
+      executing the command: `uv pip install maildump`, and then run it in the
       background by executing the command: `maildump -p maildump.pidfile` (it
       will start listening for SMTP connections on port 1025; see also:
       `maildump --help`).

@@ -9,6 +9,12 @@ ENV DEBIAN_FRONTEND noninteractive
 RUN \
     # install base dependencies
     apt update && \
+    # Next step is related to the *eMudhra CA* problem
+    # (see: https://emudhra.we-have-a-problem.com/):
+    # * let us explicitly install the `ca-certificates`
+    #   package, ensuring it is in a secure version
+    apt install -y ca-certificates && \
+    apt upgrade -y && \
     apt install -y \
         build-essential \
         curl \
@@ -30,14 +36,12 @@ RUN \
         ssh \
         swig \
         systemd \
-        virtualenv \
         wget \
         zlib1g-dev \
         apache2 \
-        pip \
-        libapache2-mod-wsgi-py3 \
-        python3-virtualenv && \
-        bash -c "echo 'ServerName localhost' >> /etc/apache2/apache2.conf";
+        libapache2-mod-wsgi-py3 && \
+    apt-get clean && \
+    bash -c "echo 'ServerName localhost' >> /etc/apache2/apache2.conf";
 
 RUN \
     # create dataman user
@@ -79,7 +83,7 @@ RUN \
 # Install N6DataPipeline
 RUN . /home/dataman/venv-n6datapipeline/bin/activate && \
     cd /home/dataman/n6 && \
-    ./do_setup.py -u N6DataPipeline
+    ./do_setup.py N6DataPipeline
 
 # Copy n6 conf files
 RUN cp -f /home/dataman/n6/etc/streamapi/n6/*.conf /home/dataman/.n6; \
@@ -92,7 +96,7 @@ RUN cp -f /home/dataman/n6/etc/streamapi/n6/*.conf /home/dataman/.n6; \
 # Install N6DataPipeline
 RUN . /home/dataman/venv-n6brokerauthapi/bin/activate && \
     cd /home/dataman/n6 && \
-    ./do_setup.py -u N6BrokerAuthApi
+    ./do_setup.py N6BrokerAuthApi
 
 RUN cp -f /home/dataman/n6/etc/streamapi/apa_config/* /home/dataman/apa_config/; \
     cp -f /home/dataman/n6/etc/streamapi/apache2/* /etc/apache2/sites-available/;
@@ -110,4 +114,3 @@ ENTRYPOINT ["/home/dataman/entrypoint.sh"]
 #     service rsyslog start >/dev/null 2>&1 && \
 #     sudo /usr/sbin/apache2ctl -D FOREGROUND
 CMD ["sudo","/usr/sbin/apache2ctl", "-D", "FOREGROUND"]
-

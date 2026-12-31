@@ -1,4 +1,4 @@
-# Copyright (c) 2020-2023 NASK. All rights reserved.
+# Copyright (c) 2020-2026 NASK. All rights reserved.
 
 import datetime
 import os
@@ -7,6 +7,7 @@ from collections.abc import (
     Hashable,
 )
 from typing import (
+    TYPE_CHECKING,
     Any,
     Literal,
     Protocol,
@@ -15,6 +16,8 @@ from typing import (
     Union,
     runtime_checkable,
 )
+if TYPE_CHECKING:
+    from typing import ParamSpec  # (at runtime, available only in Python 3.10+)
 
 from sqlalchemy.sql.expression import ColumnElement
 from typing_extensions import Self
@@ -24,7 +27,15 @@ T = TypeVar('T')
 T_co = TypeVar('T_co', covariant=True)
 T_contra = TypeVar('T_contra', contravariant=True)
 
+if TYPE_CHECKING:
+    P = ParamSpec('P')
+
 HashableT = TypeVar('HashableT', bound=Hashable)
+
+KeyT = TypeVar("KeyT", bound=Hashable)
+ValueT = TypeVar("ValueT")
+
+EitherStrOrBytesT = TypeVar('EitherStrOrBytesT', str, bytes)
 
 DateTime = datetime.datetime
 String = str  # <- TODO: replace with `str` everywhere...

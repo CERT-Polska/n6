@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# Copyright (c) 2013-2025 NASK. All rights reserved.
+# Copyright (c) 2013-2026 NASK. All rights reserved.
 
 """
 `do_setup.py` is the *n6* installation script.
@@ -32,22 +32,17 @@ run in a Python virtual environment.
   (`-x` is an abbreviation for `--n6-package-extras`)
 
 * Uninstall everything, unconditionally delete `*.egg-info` files and
-  other build artifacts (if any), then update *pip* and *uv*, and then
-  install all *n6* packages and their basic dependencies:
+  other build artifacts (if any), and then install all *n6* packages
+  and their basic dependencies:
 
-      ./do_setup.py -U -u all
+      ./do_setup.py -U all
 
-  (`-U` is an abbreviation for `--first-uninstall-all-and-clean-up`;
-  `-u` is an abbreviation for `--update-basic-setup-tools`)
+  (`-U` is an abbreviation for `--first-uninstall-all-and-clean-up`)
 
 * Just *uninstall* everything and unconditionally delete `*.egg-info`
   files and other build artifacts (if any):
 
       ./do_setup.py -U ''
-
-* Just update *pip* and *uv*:
-
-      ./do_setup.py -u ''
 
 * Install *for development* (i.e., in the *editable* mode) all *n6*
   packages and their basic dependencies:
@@ -152,6 +147,12 @@ run in a Python virtual environment.
   from/to any *uv*'s or *pip*'s cache files:
 
       ./do_setup.py --no-cache N6DataSources N6AdminPanel
+
+* Do not do anything, except updating/installing *pip* and *uv* to be in
+  correct versions (which is always done, unless either the `-h`/`--help`
+  or the `-E`/`--no-enforce-uv-and-pip-versions` option is specified...):
+
+      ./do_setup.py ''
 """
 
 from __future__ import annotations
@@ -160,6 +161,7 @@ import ast
 import argparse
 import collections
 import contextlib
+import importlib.metadata
 import json
 import logging
 import logging.config
@@ -252,6 +254,10 @@ PER_PACKAGE_EXTRA_REQUIREMENTS_FILENAME_FMT = 'requirements-{extra}.txt'
 ALL_CORE_REQUIREMENTS_DIRNAME = 'requirements'
 ALL_BONUS_COMPANIONS_REQUIREMENTS_DIRNAME_GLOB_PATTERN = 'requirements-*'
 ALL_REQUIREMENTS_FILENAME = "requirements-ALL.txt"
+PIP_REQUIREMENTS_IN_FILENAME = 'requirements-pip.in'
+PIP_REQUIREMENTS_FILENAME = 'requirements-pip.txt'
+UV_REQUIREMENTS_IN_FILENAME = 'requirements-uv.in'
+UV_REQUIREMENTS_FILENAME = 'requirements-uv.txt'
 MANUAL_CONSTRAINTS_FILENAME = "manual-constraints.txt"
 
 EGG_INFO_SUFFIX = '.egg-info'
@@ -261,16 +267,22 @@ PER_PACKAGE_BUILD_ARTIFACT_GLOB_PATTERNS = [
     f'n6*{EGG_INFO_SUFFIX}'
 ]
 
-PIP_CONSTANT_OPTIONS = [
-    '--isolated',
-    '--no-input',
-    '--require-virtualenv',
-]
+# Related to *eMudhra Intermediate CA Compromise*
+# (see: https://emudhra.we-have-a-problem.com/).
+MIN_REQUIRED_PIP_VERSION = (26, 2, 2)
+MIN_REQUIRED_PIP_VERSION_STR = '.'.join(map(str, MIN_REQUIRED_PIP_VERSION))
+MIN_REQUIRED_UV_VERSION = (0, 13, 5)
+MIN_REQUIRED_UV_VERSION_STR = '.'.join(map(str, MIN_REQUIRED_UV_VERSION))
+
 UV_PIP_CONSTANT_OPTIONS = [
     '--no-config',
     '--no-python-downloads',
     '--no-progress',
 ]
+PYTHON_CONSTANT_OPTIONS = [
+    '-I',  # Run Python in *isolated mode*.
+]
+SUBPROCESS_OMITTED_ENV_VAR_PREFIXES = ('UV_', 'PIP_')
 RM_COMMAND = '/bin/rm'
 
 
@@ -322,7 +334,8 @@ class ScriptArgumentParser(argparse.ArgumentParser):
                 f"value duplicates (repeated occurrences of a value) "
                 f"as well as redundant '' values (empty strings) are "
                 f"ignored (which may occasionally prove useful when "
-                f"scripting using custom environment variables...)"
+                f"scripting with custom environment variables being "
+                f"involved...)"
             ),
         )
         self.add_argument(
@@ -350,15 +363,16 @@ class ScriptArgumentParser(argparse.ArgumentParser):
             help=(
                 f"one or more identifiers of the n6 packages' *extras* "
                 f"(aka *optional dependencies*) to be included during "
-                f"installation (if applicable for an n6 package being "
+                f"installation (if applicable to an n6 package being "
                 f"installed); each EXTRA value must exist as a key in "
                 f"the \"project.optional-dependencies\" table in any "
                 f"n6 package's `pyproject.toml`, that is, must be one "
                 f"of: {legal_extras_listing}; note: value duplicates "
                 f"(repeated occurrences of a value) and any '' values "
                 f"(empty strings) are ignored (which may occasionally "
-                f"prove useful when scripting using custom environment "
-                f"variables...); by default, no *extras* are included"
+                f"prove useful when scripting with custom environment "
+                f"variables being involved...); by default, no *extras* "
+                f"are included"
             ),
         )
         self.add_argument(
@@ -408,8 +422,8 @@ class ScriptArgumentParser(argparse.ArgumentParser):
                 "enable automatic installation of those custom "
                 "\"bonus\" n6 packages (aka *bonus companions* "
                 "or *bc* packages) whose directory names (e.g., "
-                "'N6DataSources-any_alnum_chars') correspond to "
-                "those *core* n6 packages which are explicitly "
+                "'N6DataSources-some_alphanumeric_chars') correspond "
+                "to those *core* n6 packages which are explicitly "
                 "listed as to be installed (e.g., 'N6DataSources')"
             ),
         )
@@ -435,8 +449,8 @@ class ScriptArgumentParser(argparse.ArgumentParser):
                 "note: value duplicates (repeated occurrences of a "
                 "value) and any '' values (empty strings) are ignored "
                 "(which may occasionally prove useful when scripting "
-                "using custom environment variables...); by default, "
-                "no additional packages are installed"
+                "with custom environment variables being involved...); "
+                "by default, no additional packages are installed"
             ),
         )
         self.add_argument(
@@ -486,21 +500,17 @@ class ScriptArgumentParser(argparse.ArgumentParser):
             ),
         )
         self.add_argument(
-            '-u', '--update-basic-setup-tools',
+            '-E', '--no-enforce-uv-and-pip-versions',
             action='store_true',
             help=(
-                "before any other `uv pip` operations, execute "
-                "`uv pip install --upgrade` regarding just the "
-                "'uv' and 'pip' packages themselves"
-            ),
-        )
-        self.add_argument(
-            '-E', '--no-ensure-uv',
-            action='store_true',
-            help=(
-                "disable the default mechanism of automatic "
-                "installation of 'uv' before any other operations "
-                "if 'uv' is not already installed"
+                f"disable the default mechanism (normally triggered "
+                f"before any other operations) of enforcing that 'uv' "
+                f"and 'pip' are installed in the versions specified in "
+                f"the respective `requirements-{{uv,pip*}}.txt` files "
+                f"(note that specifying this option when 'uv' is older "
+                f"than v{MIN_REQUIRED_UV_VERSION_STR} or not installed, "
+                f"or 'pip' is older than v{MIN_REQUIRED_PIP_VERSION_STR}, "
+                f"immediately causes a fatal error)"
             ),
         )
         self.add_argument(
@@ -688,8 +698,7 @@ class ParsedScriptArguments(Protocol):
     keep_build_artifacts: bool
     first_clean_up: bool
     first_uninstall_all_and_clean_up: bool
-    update_basic_setup_tools: bool
-    no_ensure_uv: bool
+    no_enforce_uv_and_pip_versions: bool
 
     dry_run: bool
     no_cache: bool
@@ -829,6 +838,20 @@ class SystemFacade:
         )
         return all_n6_package_extras
 
+    @cached_property
+    def last_command_stdout(self) -> str:
+        # To be set by the `run_command()` method -- whenever it is
+        # called: to the subprocess's stdout if the method received
+        # `capture_output=True`; otherwise, to an empty string.
+        return ''
+
+    @cached_property
+    def last_command_stderr(self) -> str:
+        # To be set by the `run_command()` method -- whenever it is
+        # called: to the subprocess's stderr if the method received
+        # `capture_output=True`; otherwise, to an empty string.
+        return ''
+
     # * Logging-related stuff:
 
     @property
@@ -882,12 +905,14 @@ class SystemFacade:
     def run_command(
         self,
         *args: Union[str, PurePosixPath],
-        never_raise_for_exit_status: bool = False,
+        capture_output: bool = False,
     ) -> int:
         assert self._dry_run is not None  # (already set to True or False)
         assert args
 
         args = [str(a) if isinstance(a, PurePosixPath) else a for a in args]
+        if str(args[0]) == str(self.python_exe_path):
+            args[1:1] = PYTHON_CONSTANT_OPTIONS
         assert all(isinstance(a, str) for a in args)
 
         cur_dir = os.getcwd()
@@ -902,10 +927,23 @@ class SystemFacade:
             print(json.dumps(args), file=self._commands_dump_file)
 
         if not self._dry_run:
-            exit_status = subprocess.run(args, cwd=cur_dir).returncode
+            env = {
+                name: value
+                for name, value in os.environ.items()
+                if not name.startswith(SUBPROCESS_OMITTED_ENV_VAR_PREFIXES)
+            }
+            process_info = subprocess.run(
+                args,
+                env=env,
+                cwd=cur_dir,
+                capture_output=capture_output,
+                encoding='utf-8',
+                errors='backslashreplace',
+            )
+            self.last_command_stdout = process_info.stdout or ''
+            self.last_command_stderr = process_info.stderr or ''
+            exit_status = process_info.returncode
             if exit_status != 0:
-                if never_raise_for_exit_status:
-                    return exit_status
                 sys.exit(
                     f'exiting after an error from the '
                     f'external command {command_repr}',
@@ -916,9 +954,50 @@ class SystemFacade:
 
     # * Other public methods:
 
-    @staticmethod
-    def are_we_in_virtual_environment() -> bool:
-        return sys.prefix != sys.base_prefix
+    def verify_uv_is_sufficiently_new(self) -> None:
+        if self._dry_run:
+            return
+        uv_version = self._get_currently_installed_pkg_version_or_none('uv')
+        if uv_version is None:
+            sys.exit(
+                f"fatal error: it seems that 'uv' is not "
+                f"installed in this virtual environment",
+            )
+        uv_version_str = '.'.join(map(str, uv_version))
+        if uv_version < MIN_REQUIRED_UV_VERSION:
+            sys.exit(
+                f"fatal error: too old 'uv' (version {uv_version_str}; "
+                f'minimum acceptable is {MIN_REQUIRED_UV_VERSION_STR})',
+            )
+        self.log_done_op(
+            f"OK, 'uv' is sufficiently new (version "
+            f"%s >= minimum acceptable version %s)",
+            uv_version_str,
+            MIN_REQUIRED_UV_VERSION_STR,
+        )
+
+    def verify_pip_is_sufficiently_new_or_uninstalled(self) -> None:
+        if self._dry_run:
+            return
+        pip_version = self._get_currently_installed_pkg_version_or_none('pip')
+        if pip_version is None:
+            self.log_done_op(
+                "OK, 'pip' is not installed at all (note that once 'uv' is "
+                "installed, 'pip' is no longer required to be available)"
+            )
+            return
+        pip_version_str = '.'.join(map(str, pip_version))
+        if pip_version < MIN_REQUIRED_PIP_VERSION:
+            sys.exit(
+                f"fatal error: too old 'pip' (version {pip_version_str}; "
+                f'minimum acceptable is {MIN_REQUIRED_PIP_VERSION_STR})',
+            )
+        self.log_done_op(
+            f"OK, 'pip' is sufficiently new (version "
+            f"%s >= minimum acceptable version %s)",
+            pip_version_str,
+            MIN_REQUIRED_PIP_VERSION_STR,
+        )
 
     def normalize_n6_pkg_dirname(self, given_dirname: str) -> str:
         lowercased_dirname = given_dirname.rstrip('/').lower()
@@ -939,7 +1018,7 @@ class SystemFacade:
                 glob_patterns=PER_PACKAGE_BUILD_ARTIFACT_GLOB_PATTERNS,
             ),
         ):
-            self.run_command(RM_COMMAND, '-rf', path)
+            self.run_command(RM_COMMAND, '-rf', '--', path)
             self._found_artifact_paths.discard(path)
 
     def remove_new_obviously_junk_build_artifacts(self, arguments: ParsedScriptArguments) -> None:
@@ -956,7 +1035,7 @@ class SystemFacade:
                 or (arguments.action == ACTION_DEV and path.suffix == EGG_INFO_SUFFIX)
             )
             if not is_protected:
-                self.run_command(RM_COMMAND, '-rf', path)
+                self.run_command(RM_COMMAND, '-rf', '--', path)
 
     #
     # Non-public internals
@@ -981,6 +1060,8 @@ class SystemFacade:
             'n6_pkg_to_pyproject',
             'n6_pkg_to_extras',
             'all_n6_package_extras',
+            'last_command_stdout',
+            'last_command_stderr',
             '_lowercased_to_actual_dirname',
             '_dry_run_according_to_env_var',
             '_commands_dump_enabled',
@@ -1089,7 +1170,7 @@ class SystemFacade:
         try:
             if tomllib is None:
                 # XXX: Py3.9... Temporary ugly hack:
-                content = pyproject_path.read_text()
+                content = pyproject_path.read_text(encoding='utf-8')
 
                 project_section_re = r'(?ams)^\[project](.*?)^\[\w+'
                 project_section = re.search(project_section_re, content)[1]
@@ -1177,6 +1258,22 @@ class SystemFacade:
         else:
             yield
 
+    def _get_currently_installed_pkg_version_or_none(
+        self,
+        pkg_name: str,
+    ) -> tuple[int, ...] | None:
+        try:
+            version_str = importlib.metadata.version(pkg_name)
+        except importlib.metadata.PackageNotFoundError:
+            return None
+        try:
+            return tuple(map(int, version_str.split('.')))
+        except ValueError as exc:
+            sys.exit(
+                f'fatal error: failed to parse the version of '
+                f'{pkg_name!a}: {version_str!a} ({str(exc)!a})',
+            )
+
     def _on_success(self) -> None:
         if self._successful_command_memos:
             self.logger.info(
@@ -1214,11 +1311,14 @@ def main() -> None:
 
     try:
         with sf.ready_to_run_commands(arguments):
-            if not arguments.no_ensure_uv:
-                ensure_uv(arguments)
-
-            if arguments.update_basic_setup_tools:
-                update_basic_setup_tools(arguments)
+            if not arguments.no_enforce_uv_and_pip_versions:
+                uv_just_installed_by_pip = ensure_uv(arguments)
+                enforce_uv_and_pip_versions(
+                    arguments,
+                    force_reinstall=uv_just_installed_by_pip,
+                )
+            sf.verify_uv_is_sufficiently_new()
+            sf.verify_pip_is_sufficiently_new_or_uninstalled()
 
             if arguments.first_uninstall_all_and_clean_up:
                 uninstall_all(arguments)
@@ -1253,81 +1353,173 @@ def main() -> None:
 
 def ensure_uv(
     arguments: ParsedScriptArguments,
+) -> bool:
+    try:
+        importlib.metadata.version('uv')
+    except importlib.metadata.PackageNotFoundError:
+        pass  # See below...
+    else:
+        return False  # OK, `uv` was already installed.
+
+    # Note: although, at this moment, the `pip` version may be older
+    # than `MIN_REQUIRED_PIP_VERSION` and -- therefore -- vulnerable
+    # to MITM attacks that make advantage of *eMudhra Intermediate CA
+    # Compromise*, this is not a problem here -- considering that we
+    # use `pip` only to install `uv` (if it is missing), always with
+    # `--require-hashes` and `--no-deps` (and other flags...). That
+    # should make this particular operation secure regardless of the
+    # version of `pip` (perhaps unless it is an extremely old version
+    # -- but then, most likely, those flags would make `pip` exit with
+    # an "unrecognized option"-like error...).
+    pip_options = [
+        '--disable-pip-version-check',
+        '--isolated',
+        '--no-deps',
+        '--no-input',
+        '--only-binary',
+        ':all:',
+        '--require-hashes',
+        '--require-virtualenv',
+    ]
+    if arguments.no_cache:
+        pip_options.append('--no-cache-dir')
+    if arguments.never_compile_bytecode:
+        pip_options.append('--no-compile')
+    requirements_dir = sf.top_dir_path / ALL_CORE_REQUIREMENTS_DIRNAME
+    sf.run_command(
+        sf.python_exe_path,
+        '-m',
+        'pip',
+        'install',
+        *pip_options,
+        '-r',
+        requirements_dir / UV_REQUIREMENTS_FILENAME,
+    )
+    sf.log_done_op("OK, installed 'uv'")
+    return True
+
+
+def enforce_uv_and_pip_versions(
+    arguments: ParsedScriptArguments,
+    *,
+    force_reinstall: bool,
 ) -> None:
-    exit_status = sf.run_command(
+    options = []
+    if force_reinstall:
+        options.append('--reinstall')
+    if arguments.no_cache:
+        options.append('--no-cache')
+    if not arguments.never_compile_bytecode:
+        options.append('--compile-bytecode')
+    options.extend([
+        '--no-deps',
+        '--require-hashes',
+        '--only-binary',
+        ':all:',
+    ])
+    requirements_dir = sf.top_dir_path / ALL_CORE_REQUIREMENTS_DIRNAME
+
+    # * Dealing with `uv`:
+
+    install(
+        *options,
+        '-r',
+        requirements_dir / UV_REQUIREMENTS_FILENAME,
+    )
+    sf.log_done_op(
+        "OK, reinstalled 'uv' in the correct version"
+        if force_reinstall else (
+            "OK, ensured 'uv' is in the correct "
+            "version (reinstalled only if needed)"
+        )
+    )
+
+    # * Dealing with `pip`:
+
+    if sys.version_info[:2] >= (3, 10):
+        install(
+            *options,
+            '-r',
+            requirements_dir / PIP_REQUIREMENTS_FILENAME,
+        )
+        sf.log_done_op(
+            "OK, reinstalled 'pip' in the correct version"
+            if force_reinstall else (
+                "OK, ensured 'pip' is in the correct "
+                "version (reinstalled only if needed)"
+            )
+        )
+        return
+
+    # XXX... Py3.9 :-/
+    try:
+        importlib.metadata.version('pip')
+    except importlib.metadata.PackageNotFoundError:
+        return  # OK, `pip` is already *uninstalled*.
+    sf.logger.warning(
+        f"unfortunately, the newest Python-%s.%s-compatible version "
+        f"of 'pip' is vulnerable to MITM attacks that make advantage "
+        f"of *eMudhra Intermediate CA Compromise*; this is why 'pip' "
+        f"will now be *uninstalled*, rather than upgraded! (it is OK "
+        f"to uninstall it, since 'uv' is already installed)",
+        sys.version_info[0], sys.version_info[1],
+    )
+    uninstall_options = list(UV_PIP_CONSTANT_OPTIONS)
+    if arguments.no_cache:
+        uninstall_options.append('--no-cache')
+    sf.run_command(
         sf.python_exe_path,
         '-m',
         'uv',
-        '--version',
-        *UV_PIP_CONSTANT_OPTIONS,
-        never_raise_for_exit_status=True,
+        'pip',
+        'uninstall',
+        *uninstall_options,
+        '--',
+        'pip',
     )
-    if exit_status != 0:
-        options = list(PIP_CONSTANT_OPTIONS)
-        if arguments.no_cache:
-            options.append('--no-cache-dir')
-        sf.run_command(
-            sf.python_exe_path,
-            '-m',
-            'pip',
-            'install',
-            '-qq',  # <- To silence warning about outdated *pip*.
-            *options,
-            'uv',
-        )
-        sf.log_done_op("OK, installed 'uv'")
+    sf.log_done_op("OK, uninstalled 'pip'")
 
 
 def uninstall_all(
     arguments: ParsedScriptArguments,
 ) -> None:
-    uv_pip_options = list(UV_PIP_CONSTANT_OPTIONS)
+    options = list(UV_PIP_CONSTANT_OPTIONS)
     if arguments.no_cache:
-        uv_pip_options.append('--no-cache')
-
-    format_uv_pip = (
-        (
-            shlex.quote(str(sf.python_exe_path))
-            .replace('{', '{{')
-            .replace('}', '}}')
-        )
-        + ' -m uv pip {} '
-        + ' '.join(uv_pip_options)
-    ).format
-
-    uv_pip_list_options = (
-        ' --format freeze'
-        ' --exclude uv'
-        ' --exclude pip'
-        ' --no-index'
-        ' --no-color'
+        options.append('--no-cache')
+    list_only_options = [
+        '--format',
+        'freeze',
+        '--exclude',
+        'uv',
+        '--exclude',
+        'pip',
+        '--no-index',
+        '--no-color',
+    ]
+    sf.run_command(
+        sf.python_exe_path,
+        '-m',
+        'uv',
+        'pip',
+        'list',
+        *options,
+        *list_only_options,
+        capture_output=True,
     )
-
-    with tempfile.TemporaryDirectory(prefix='n6_do_setup_') as tmp_dir:
-        tmp_file = shlex.quote(f'{tmp_dir}/uv-pip-list.txt')
+    if to_uninstall := sf.last_command_stdout.split():
         sf.run_command(
-            '/bin/bash',
-            '-c',
-            (
-                f'{format_uv_pip("list")} {uv_pip_list_options} > {tmp_file} '
-                f'&& '
-                f'if [[ -s {tmp_file} ]]; then '
-                f'{format_uv_pip("uninstall")} -r {tmp_file}; '
-                f'fi'
-            ),
+            sf.python_exe_path,
+            '-m',
+            'uv',
+            'pip',
+            'uninstall',
+            *options,
+            '--',
+            *to_uninstall,
         )
         sf.log_done_op('OK, uninstalled (almost) everything')
-
-
-def update_basic_setup_tools(
-    arguments: ParsedScriptArguments,
-) -> None:
-    maybe_no_cache_opt = ['--no-cache'] if arguments.no_cache else []
-    install('--upgrade', *maybe_no_cache_opt, 'uv')
-    install('--upgrade', *maybe_no_cache_opt, 'pip')
-    sf.log_done_op(
-        "OK, updated 'uv' and 'pip' (unless already up to date)",
-    )
+    else:
+        sf.log_done_op('OK, nothing to uninstall')
 
 
 def install_packages(

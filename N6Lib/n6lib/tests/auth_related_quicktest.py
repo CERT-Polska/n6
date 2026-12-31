@@ -1,4 +1,4 @@
-# Copyright (c) 2018-2025 NASK. All rights reserved.
+# Copyright (c) 2018-2026 NASK. All rights reserved.
 
 """
 This is a -- somewhat quick and dirty but still useful -- standalone
@@ -572,7 +572,7 @@ def data_maker_for__TestAuthAPI_get_user_ids_to_org_ids(session):
                      users=[models.User(login='login1@foo.bar'),
                             models.User(login='login5@foo.bar')])
     yield models.Org(org_id='o2',
-                     users=[models.User(login='login2@foo.bar')])
+                     users=[models.User(login='log+in+2@foo.bar')])
     yield models.Org(org_id='o3',
                      users=[models.User(login='login3@foo.bar')])
     yield models.Org(org_id='o4',
@@ -586,7 +586,7 @@ def data_maker_for__TestAuthAPI_get_all_user_ids_including_blocked(session):
                      users=[models.User(login='login1@foo.bar'),
                             models.User(login='login5@foo.bar')])
     yield models.Org(org_id='o2',
-                     users=[models.User(login='login2@foo.bar')])
+                     users=[models.User(login='log+in+2@foo.bar')])
     yield models.Org(org_id='o3',
                      users=[models.User(login='login3@foo.bar')])
     yield models.Org(org_id='o4',
@@ -726,7 +726,7 @@ def data_maker_for__TestAuthAPI_get_org_ids_to_notification_configs(session):
     yield models.Org(org_id='o1',
                      email_notification_enabled=True,
                      email_notification_addresses=[
-                         models.EMailNotificationAddress(email='address@dn.pl'),
+                         models.EMailNotificationAddress(email='ad+dress@dn.pl'),
                          models.EMailNotificationAddress(email='address@x.cn'),
                      ],
                      email_notification_times=[
@@ -1978,14 +1978,14 @@ class _test_of__ldap_api_replacement__LdapAPI__search_structured__example_nonemp
             actual_name='Actual Name Zażółć',
             email_notification_enabled=True,
             email_notification_addresses=[
-                models.EMailNotificationAddress(email='address@x.foo'),
+                models.EMailNotificationAddress(email='ad+dress@x.foo'),
             ],
             stream_api_enabled=False,
             org_groups=[
                 models.OrgGroup(org_group_id='og1', comment=u'Oh! Zażółć \U0001f340'),
             ],
             users=[
-                models.User(login='foo@example.org'),
+                models.User(login='foo+bar@example.org'),
                 models.User(login='spam@example.org', password='spam'),
                 models.User(login='parrot@example.info', is_blocked=True),
             ])
@@ -2035,7 +2035,7 @@ class _test_of__ldap_api_replacement__LdapAPI__search_structured__example_nonemp
                             'n6stream-api-enabled': ['FALSE'],
                             'n6email-notifications-enabled': ['TRUE'],
                             'n6email-notifications-address': [
-                                u'address@x.foo',
+                                u'ad+dress@x.foo',
                             ],
                             'n6email-notifications-business-days-only': ['FALSE'],
                             'n6org-group-refint': [
@@ -2043,9 +2043,9 @@ class _test_of__ldap_api_replacement__LdapAPI__search_structured__example_nonemp
                             ]
                         },
                         'n6login': {
-                            'foo@example.org': {
+                            'foo+bar@example.org': {
                                 'attrs': {
-                                    'n6login': [u'foo@example.org'],
+                                    'n6login': [u'foo+bar@example.org'],
                                     'n6blocked': ['FALSE'],
                                 }
                             },
@@ -2207,7 +2207,7 @@ class _test_of_authentication_related_methods_of__auth_db__api__AuthManageAPI(
             org=o2,
         )
         u8 = models.User(
-            login='andyetanother@example.com',
+            login='and+yet+another@example.com',
             password=models.User.get_password_hash_or_none('kukuRyQu'),
             org=o2,
         )
@@ -2252,14 +2252,14 @@ class _test_of_authentication_related_methods_of__auth_db__api__AuthManageAPI(
         self._do_test(u'o2', u'yetanother@example.com', 'qwe123')
 
     def test__success_4(self):
-        self._do_test('o2', u'andyetanother@example.com', u'kukuRyQu')
+        self._do_test('o2', u'and+yet+another@example.com', u'kukuRyQu')
 
     def test__password_wrong_1(self):
         self._do_test(u'o1', u'some@example.com', u'kukuRyQu',
                       expect_password_fail=True)
 
     def test__password_wrong_2(self):
-        self._do_test('o2', 'andyetanother@example.com', 'qwe123',
+        self._do_test('o2', 'and+yet+another@example.com', 'qwe123',
                       expect_password_fail=True)
 
     def test__password_empty(self):

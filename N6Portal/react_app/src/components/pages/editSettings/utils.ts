@@ -2,6 +2,7 @@ import { convertArrayToArrayOfObjects } from 'utils/convertFormData';
 import { IOrgConfig, IUpdateInfo } from 'api/orgConfig/types';
 import { TEditSettingsForm } from 'components/pages/editSettings/EditSettingsForm';
 import { convertArrayToStringWithoutEmptyValues } from 'utils/convertFormData';
+import { normalizeFieldArrayValues } from 'utils/fieldArrayValues';
 
 export const prepareDefaultValues = (data: IOrgConfig): TEditSettingsForm => {
   const {
@@ -63,7 +64,19 @@ export const prepareUpdatedValues = (data: IUpdateInfo, org_user_logins: string[
   return updatedEntries;
 };
 
+export const normalizeSettingsValues = (data: TEditSettingsForm): TEditSettingsForm => ({
+  ...data,
+  org_user_logins: normalizeFieldArrayValues(data.org_user_logins),
+  notification_emails: normalizeFieldArrayValues(data.notification_emails),
+  notification_times: normalizeFieldArrayValues(data.notification_times),
+  asns: normalizeFieldArrayValues(data.asns),
+  fqdns: normalizeFieldArrayValues(data.fqdns),
+  ip_networks: normalizeFieldArrayValues(data.ip_networks)
+});
+
 export const parseSubmitData = (data: TEditSettingsForm, defaultValues: TEditSettingsForm): Record<string, string> => {
+  const normalizedData = normalizeSettingsValues(data);
+  const normalizedDefaults = normalizeSettingsValues(defaultValues);
   const allowedFields = [
     'actual_name',
     'notification_language',
@@ -76,28 +89,24 @@ export const parseSubmitData = (data: TEditSettingsForm, defaultValues: TEditSet
     'additional_comment'
   ];
 
-  // filter unnecessary fields and keep only these with changed value
-  const editedEntries = Object.entries(data)
+  const editedEntries = Object.entries(normalizedData)
     .filter(([key, value]) => {
       if (!allowedFields.includes(key)) return false;
 
-      const defaultValue = defaultValues[key as keyof TEditSettingsForm];
+      const defaultValue = normalizedDefaults[key as keyof TEditSettingsForm];
 
-      const hasValueChanged =
-        value instanceof Array && defaultValue instanceof Array
-          ? convertArrayToStringWithoutEmptyValues(value) === convertArrayToStringWithoutEmptyValues(defaultValue)
-          : value === defaultValue;
-
-      return !hasValueChanged;
+      return value instanceof Array && defaultValue instanceof Array
+        ? convertArrayToStringWithoutEmptyValues(value) !== convertArrayToStringWithoutEmptyValues(defaultValue)
+        : value !== defaultValue;
     })
     .map(([key, value]) => [key, value instanceof Array ? convertArrayToStringWithoutEmptyValues(value) : `${value}`]);
 
-  const addedUserLogins = data.org_user_logins
-    .filter((user) => !defaultValues.org_user_logins.some((defaultUser) => defaultUser.value === user.value))
+  const addedUserLogins = normalizedData.org_user_logins
+    .filter((user) => !normalizedDefaults.org_user_logins.some((defaultUser) => defaultUser.value === user.value))
     .map((user) => user.value);
 
-  const removedUserLogins = defaultValues.org_user_logins
-    .filter((defaultUser) => !data.org_user_logins.some((user) => user.value === defaultUser.value))
+  const removedUserLogins = normalizedDefaults.org_user_logins
+    .filter((defaultUser) => !normalizedData.org_user_logins.some((user) => user.value === defaultUser.value))
     .map((user) => user.value);
 
   if (addedUserLogins.length > 0) {
@@ -108,9 +117,7 @@ export const parseSubmitData = (data: TEditSettingsForm, defaultValues: TEditSet
     editedEntries.push(['removed_user_logins', removedUserLogins.join(',')]);
   }
 
-  return {
-    ...Object.fromEntries(editedEntries)
-  };
+  return Object.fromEntries(editedEntries);
 };
 
 export const getMissingFields = (

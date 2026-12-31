@@ -1,4 +1,4 @@
-# Copyright (c) 2018-2025 NASK. All rights reserved.
+# Copyright (c) 2018-2026 NASK. All rights reserved.
 
 import string
 
@@ -63,14 +63,14 @@ def _verified_as_ascii_only_str(val):
     return val
 
 
-def _ascii_only_ldap_safe_str_strip(val):
+def _ascii_only_ldap_safe_str_strip(val, force_allow=frozenset()):
     # XXX: forbidding "LDAP-unsafe" chars is needed only temporarily (until LDAP stuff is dropped)
     val = _verified_as_ascii_only_str(val)
     val = val.strip()
     if val.startswith('#'):
         raise FieldValueError(
             public_message='Value {value!a} starts with illegal "#" prefix.'.format(value=val))
-    illegal_characters = LDAP_UNSAFE_CHARACTERS.intersection(val)
+    illegal_characters = LDAP_UNSAFE_CHARACTERS.intersection(val) - force_allow
     if illegal_characters:
         raise FieldValueError(
             public_message='Value {value!a} contains illegal character(s): {chars}.'.format(
@@ -78,6 +78,10 @@ def _ascii_only_ldap_safe_str_strip(val):
                 chars=', '.join(sorted("'{}'".format(ascii_str(ch))
                                        for ch in illegal_characters))))
     return val
+
+
+def _ascii_only_ldap_safe_but_plus_str_strip(val):
+    return _ascii_only_ldap_safe_str_strip(val, force_allow=frozenset('+'))
 
 
 def _to_none_if_empty_or_whitespace(val):
@@ -108,6 +112,10 @@ _adjust_ascii_only_to_unicode_stripped_or_none = chained(
 
 _adjust_ascii_only_ldap_safe_to_unicode_stripped = (
     make_adjuster_applying_callable(_ascii_only_ldap_safe_str_strip))
+
+
+_adjust_ascii_only_ldap_safe_but_plus_to_unicode_stripped = (
+    make_adjuster_applying_callable(_ascii_only_ldap_safe_but_plus_str_strip))
 
 
 _adjust_ascii_only_ldap_safe_to_unicode_stripped_or_none = chained(
@@ -219,7 +227,7 @@ class AuthDBValidators(object):
     validator_for__registration_request__submitted_on = _adjust_time
     validator_for__registration_request__modified_on = _adjust_time
     validator_for__registration_request__email = chained(
-        _adjust_ascii_only_ldap_safe_to_unicode_stripped,
+        _adjust_ascii_only_ldap_safe_but_plus_to_unicode_stripped,
         make_adjuster_using_data_spec('registration_request_email_being_candidate_login'))
     validator_for__registration_request__terms_lang = _adjust_country_code
 
@@ -233,14 +241,14 @@ class AuthDBValidators(object):
     validator_for__org_config_update_request__modified_on = _adjust_time
 
     validator_for__user__login = chained(
-        _adjust_ascii_only_ldap_safe_to_unicode_stripped,
+        _adjust_ascii_only_ldap_safe_but_plus_to_unicode_stripped,
         make_adjuster_using_data_spec('user_login'))
 
     validator_for__org_config_update_request_user_addition_or_activation_request__user_login = chained(  # noqa
-        _adjust_ascii_only_ldap_safe_to_unicode_stripped,
+        _adjust_ascii_only_ldap_safe_but_plus_to_unicode_stripped,
         make_adjuster_using_data_spec('user_login'))
     validator_for__org_config_update_request_user_deactivation_request__user_login = chained(
-        _adjust_ascii_only_ldap_safe_to_unicode_stripped,
+        _adjust_ascii_only_ldap_safe_but_plus_to_unicode_stripped,
         make_adjuster_using_data_spec('user_login'))
 
     validator_for__user__api_key_id = chained(

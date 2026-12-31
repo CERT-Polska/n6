@@ -30,7 +30,6 @@ dependencies = [
     "pystemmer",
     "pystempel",
     "python-dateutil",
-    "radar",
     "requests",
     "rt",
     "sqlalchemy",
@@ -101,7 +100,7 @@ n6import_to_auth_db = "n6lib.auth_db.scripts:import_to_auth_db"
 
 
 [build-system]
-requires = ["setuptools>=77.0.3"]
+requires = ["setuptools>=80.0.0"]
 build-backend = "setuptools.build_meta"
 
 [tool.setuptools.packages.find]

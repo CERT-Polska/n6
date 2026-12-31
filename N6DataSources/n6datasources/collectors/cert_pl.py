@@ -1,4 +1,4 @@
-# Copyright (c) 2020-2025 NASK. All rights reserved.
+# Copyright (c) 2020-2026 NASK. All rights reserved.
 
 """
 Collectors: `cert-pl.shield`.
@@ -24,19 +24,28 @@ class CertPlShieldCollector(BaseDownloadingTimeOrderedRowsCollector):
     # *not* be propagated to this collector. The reason we override the
     # configuration specification for this collector is that we need the
     # `url` and `row_count_mismatch_is_fatal` values to be hardcoded
-    # (see `set_configuration()` below) rather than kept customizable.
+    # (see `set_configuration()` below) rather than kept customizable
+    # (except that one can set `custom_url` to override the `url`'s
+    # hardcoded value -- if they really know what they are doing...).
     config_spec_pattern = '''
         [{collector_class_name}]
+
         base_request_headers = {{}} :: py_namespaces_dict
         download_retries = 3 :: int
         download_timeout = (12.1, 25) :: download_timeout
         heartbeat_interval = 60 :: int
         state_dir = ~/.n6state :: path
+
+        # In most cases this one should be left empty:
+        custom_url = :: str
     '''
 
     def set_configuration(self):
         super().set_configuration()
-        self.config['url'] = 'https://hole.cert.pl/domains/v2/domains.csv'
+        self.config['url'] = (
+            self.config['custom_url']
+            or 'https://hole.cert.pl/domains/v2/domains.csv'
+        )
         self.config['row_count_mismatch_is_fatal'] = False
         assert self.config_full[self.__class__.__name__] is self.config
 
