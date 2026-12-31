@@ -266,7 +266,7 @@ Some features of this document's layout were inspired by
 - [lib, docs] Added to `n6lib.unit_test_helpers`:
   `JSONLinesWhoseContentIsEqualTo`.
 
-- [lib, docs] Made changes to `n6lib.http_helpers: `RequestPerformer`'s
+- [lib, docs] Made changes to `n6lib.http_helpers`: `RequestPerformer`'s
   constructor gained a new keyword-only parameter, `response_callback`;
   `MultiRequestPerformer` became *thread-safe* (now, it inherits from
   `threading.local`, so it can be used independently in multiple threads)
